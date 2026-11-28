@@ -1,0 +1,9 @@
+.env
+**/.env
+server/data/*.sqlite
+server/data/*.sqlite-shm
+server/data/*.sqlite-wal
+server/uploads/*
+client/node_modules/
+client/dist/
+server/node_modules/

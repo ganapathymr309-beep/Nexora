@@ -1,0 +1,6 @@
+require('dotenv').config({ path: require('path').resolve(__dirname, '..', '.env') })
+const accountStore = require('../src/database')
+const result = accountStore.database.prepare('PRAGMA integrity_check').get()
+console.log(`Database migration complete: ${accountStore.databasePath}`)
+console.log(`Integrity check: ${result.integrity_check}`)
+accountStore.database.close()
