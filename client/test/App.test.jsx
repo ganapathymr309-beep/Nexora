@@ -36,6 +36,16 @@ describe('Nexora frontend workflows', () => {
     }))
   }
 
+  async function fillRegistrationForm(user, email='new.student@example.com') {
+    await user.click(screen.getByRole('button', { name:'Create account' }))
+    await user.type(screen.getByPlaceholderText('Arjun Sharma'), 'New Student')
+    await user.type(screen.getByPlaceholderText('you@example.com'), email)
+    await user.type(screen.getByPlaceholderText('Your university'), 'Test University')
+    await user.type(screen.getByPlaceholderText('B.Tech'), 'B.Tech')
+    await user.type(screen.getByPlaceholderText('2027'), '2028')
+    await user.type(screen.getByPlaceholderText('At least 8 characters'), 'TestPassword123!')
+  }
+
   it('opens the authentication page', () => {
     renderApp('/')
     expect(screen.getByRole('heading', { level:1, name:/discover your potential/i })).toBeTruthy()
@@ -46,6 +56,68 @@ describe('Nexora frontend workflows', () => {
     await userEvent.click(screen.getByRole('button', { name:'Create account' }))
     expect(screen.getByRole('heading', { name:'Create your account' })).toBeTruthy()
     expect(screen.getByPlaceholderText('Arjun Sharma')).toBeTruthy()
+  })
+
+  it('submits registration JSON, stores the returned token, and opens the dashboard', async () => {
+    let registrationRequest
+    const fetchMock = vi.fn(async (url, options={}) => {
+      const requestUrl = new URL(url, window.location.origin)
+      if (requestUrl.pathname === '/api/auth/register') {
+        registrationRequest = { url:requestUrl, options }
+        return {
+          ok:true,
+          status:201,
+          json:async()=>({token:'registered-session-token',user:{id:'test-user',name:'New Student'}})
+        }
+      }
+      return {ok:true,status:200,json:async()=>dashboardResponses[requestUrl.pathname]}
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const user = userEvent.setup()
+      renderApp('/auth')
+      await fillRegistrationForm(user)
+      await user.click(screen.getByRole('button', { name:/Create my account/i }))
+
+      expect(await screen.findByRole('heading', { name:'Welcome, Test Learner 👋' })).toBeTruthy()
+      expect(registrationRequest.url.pathname).toBe('/api/auth/register')
+      expect(registrationRequest.options.method).toBe('POST')
+      expect(registrationRequest.options.headers['Content-Type']).toBe('application/json')
+      expect(JSON.parse(registrationRequest.options.body)).toEqual({
+        name:'New Student',
+        email:'new.student@example.com',
+        username:'new.student',
+        password:'TestPassword123!',
+        college:'Test University',
+        degree:'B.Tech',
+        graduationYear:'2028'
+      })
+      expect(sessionStorage.getItem('nexora-token')).toBe('registered-session-token')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('shows registration API errors without storing a token or navigating', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok:false,
+      status:409,
+      json:async()=>({error:'Email or username already exists'})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const user = userEvent.setup()
+      renderApp('/auth')
+      await fillRegistrationForm(user)
+      await user.click(screen.getByRole('button', { name:/Create my account/i }))
+
+      expect((await screen.findByRole('alert')).textContent).toContain('Email or username already exists')
+      expect(screen.getByRole('heading', { name:'Create your account' })).toBeTruthy()
+      expect(sessionStorage.getItem('nexora-token')).toBeNull()
+      expect(localStorage.getItem('nexora-token')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('opens password reset request flow', async () => {
