@@ -3,6 +3,8 @@
 **Audit date:** 2026-11-29  
 **Scope:** Follow-up implementation based on the source audit in this report. Existing Nexora architecture and application features were preserved.
 
+> Historical snapshot: this feature audit describes the SQLite persistence implementation before the PostgreSQL migration. Its feature workflow findings are a prior verification record; database, environment, and deployment statements are superseded by the current [README.md](README.md).
+
 ## Executive summary
 
 | # | Hackathon requirement | Status |

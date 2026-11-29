@@ -20,15 +20,15 @@ npm install
 npm run dev
 ```
 
-From the repository root, copy `server/.env.example` to `server/.env` and `client/.env.example` to `client/.env`. Put `GEMINI_API_KEY` and other credentials only in `server/.env`; the client environment file is for the public API URL only. Generate a local signing secret with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"` and put the result in `JWT_SECRET`. The `.env` files are ignored by Git and should never be committed. Real account registration and login work locally using a SQLite account database stored at `server/data/accounts.sqlite` by default. Accounts and bcrypt password hashes persist across server restarts. Set `ACCOUNTS_DB_PATH` to choose another location.
+From the repository root, copy `server/.env.example` to `server/.env` and `client/.env.example` to `client/.env`. Set `DATABASE_URL` in the backend environment to a PostgreSQL connection string, then add a unique `JWT_SECRET` (generate one with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`). Keep `GEMINI_API_KEY` and database credentials only in `server/.env`; the client environment file is for the public API URL only. The `.env` files are ignored by Git and should never be committed.
 
-Nexora uses one SQLite database as the permanent source of truth for accounts and application data, including profiles, CareerDNA data, careers, roadmaps, projects, assessments, interviews, resumes, portfolios, evidence, notifications and admin records. The database is initialized automatically on server startup and existing data is preserved.
+The backend uses PostgreSQL as the source of truth for accounts and application data, including profiles, CareerDNA data, careers, roadmaps, projects, assessments, interviews, resumes, portfolios, evidence, notifications and admin records. The schema and seed data are initialized by `npm run db:migrate` and verified before the API listens. Use a disposable local/test database for development; do not point automated tests at production.
 
-SQLite is the application's only persistent database. A legacy optional MongoDB connection is not required for application functionality. The application includes clearly labelled demo career guidance; it does not claim that demo AI analysis or employment outcomes are real.
+A legacy optional MongoDB connection is not used for application persistence. Demo AI responses are labelled and are not represented as live Gemini output or employment predictions.
 
 ## AI features and Gemini configuration
 
-The backend AI provider is configurable with `AI_PROVIDER=auto|gemini|demo`. With `auto` (the default), a configured `GEMINI_API_KEY` enables Gemini; without a key, requests use labelled deterministic demo responses. `gemini` requires a valid server-side key at startup, and `demo` deliberately disables provider calls. Set `GEMINI_MODEL` to a supported GenerateContent model; the configured default is `gemini-4-hydrogen`. Keep the key only in the backend `.env` file and never expose it through frontend environment variables.
+The backend calls Gemini's REST GenerateContent API using the server-only `GEMINI_API_KEY`; it does not include the Google SDK. `AI_PROVIDER=gemini` requires the key at startup, `auto` uses Gemini when a key is set, and `demo` deliberately disables provider calls. The configured model is `gemini-4-hydrogen`. Keep the key only in backend environment variables and never expose it through frontend build variables.
 
 The shared AI service powers CareerDNA analysis, career recommendations and comparisons, CareerTwin analysis, skill-gap and HireReady advice, roadmap generation, project recommendations and mentor assistance, resume analysis, interview questions and feedback, and Career Copilot. Authenticated requests are grounded in the current student's saved profile and relevant career, skill, roadmap, assessment, interview, project or resume data. Important reports are persisted per user; generated roadmap tasks, interview sessions and feedback, and resume analysis use their existing database records. AI-generated guidance is advisory and does not create unsupported achievements or readiness scores. Uploaded or user-provided text is treated as untrusted input.
 
@@ -40,37 +40,37 @@ AI responses identify their mode as `ai`, `demo`, or `demo-fallback`. Provider e
 - `server/npm run dev` — backend development server
 - `server/npm run db:migrate` — initialize/additive database migrations
 - `server/npm run db:check` — verify the database schema and integrity
-- `server/npm run db:backup` — create a timestamped backup in `server/backups` (or `BACKUP_DIR`)
-- `server/npm run db:restore -- <backup-file>` — replace the local database with a backup; stop the server first
+- `server/npm run db:backup` — create a PostgreSQL JSON backup in `server/backups` (or `BACKUP_DIR`)
+- `server/npm run db:restore -- <backup-file>` — replace the target database with a JSON backup; stop the server first
+- `server/npm run db:import-sqlite -- <sqlite-file>` — one-time import of an existing SQLite database
 - `server/npm test` — run backend API, AI provider, persistence and security tests
 - `server/npm run db:bootstrap-admin` — securely set the configured admin role and password
 
 ## Production deployment (Vercel + Render)
 
-The checked-in deployment setup uses Vercel for the static React/Vite frontend and one Render web service for the Express API. Render mounts a persistent disk at `/var/data`; SQLite and backup files must live there, not in the service's deploy directory. The blueprint is in [`render.yaml`](./render.yaml), the Vercel SPA fallback is in [`client/vercel.json`](./client/vercel.json), and the frontend API URL example is in [`client/.env.example`](./client/.env.example).
+The checked-in deployment setup uses Vercel for the static React/Vite frontend and Render for the Express API, with PostgreSQL (Neon) persistence. No Render disk is required. The blueprint is in [`render.yaml`](./render.yaml), the Vercel SPA fallback is in [`client/vercel.json`](./client/vercel.json), and the frontend API URL example is in [`client/.env.example`](./client/.env.example).
 
-This SQLite arrangement is suitable for a single Render instance. Do not scale the API horizontally or attach the SQLite file to multiple app instances. SQLite WAL databases need one host with durable local storage; for multi-instance/high-availability deployment, migrate the repository layer to a managed relational database (for example PostgreSQL) and move binary uploads to private object storage before scaling.
+The API uses a PostgreSQL pool and requires `DATABASE_URL` with TLS for Neon. Resume originals are stored in PostgreSQL; temporary upload files use `/tmp`. Backups written to the Render service filesystem are ephemeral and must be copied to durable, access-controlled storage.
 
 ### 1. Deploy the backend to Render
 
 1. Push the repository to a Git provider and create a Render Blueprint from it, or create a Node web service with **Root Directory** `server`.
-2. The blueprint installs with `npm ci`, runs `npm run db:migrate` immediately before `npm start` in the running service, and checks `/api/health`. Running the migration at service startup ensures it has access to the mounted persistent disk. Keep that disk mounted at `/var/data`; the database path must remain `/var/data/accounts.sqlite`.
-3. Use a paid Render instance that supports persistent disks. The blueprint requests a 1 GB disk; increase it as the SQLite database and retained resume files grow. The database and same-disk backup directory share this capacity. Disk data persists through deploys/restarts but is not a backup.
-4. Configure these service environment variables in Render:
+2. The blueprint installs with `npm ci`, runs `npm run db:migrate && npm start`, and checks `/api/health`. No persistent disk is required.
+3. Configure the Render service environment variables:
 
    | Variable | Production value |
    | --- | --- |
    | `NODE_ENV` | `production` (set by the blueprint) |
    | `JWT_SECRET` | Generated by Render; never reuse a local value |
-   | `ACCOUNTS_DB_PATH` | `/var/data/accounts.sqlite` |
+   | `DATABASE_URL` | Neon PostgreSQL connection string |
+   | `GEMINI_API_KEY` | Server-side secret from Google AI Studio |
    | `UPLOAD_TEMP_DIR` | `/tmp/nexora-uploads` |
-   | `BACKUP_DIR` | `/var/data/backups` |
    | `CLIENT_URL` | Exact HTTPS Vercel origin, e.g. `https://nexora.example.com`; comma-separate any other exact HTTPS origins |
-   | `AI_PROVIDER` | `demo` for staging; no Gemini key is required |
-   | `GEMINI_MODEL` | `gemini-4-hydrogen` (supported model ID; check Google's [current model list](https://ai.google.dev/gemini-api/docs/models) before changing it) |
+   | `AI_PROVIDER` | `gemini` (the blueprint requires the secret and fails startup if it is missing) |
+   | `GEMINI_MODEL` | `gemini-4-hydrogen` ([Google model list](https://ai.google.dev/gemini-api/docs/models)) |
    | `RESET_DEMO_ENABLED` | `false` |
 
-   The production server refuses to start without a 32-character JWT secret, an absolute SQLite path, a valid HTTPS frontend origin, and valid AI configuration. Staging uses labelled demo AI responses; when you are ready for live Gemini, add `GEMINI_API_KEY` as a Render secret and change `AI_PROVIDER` to `gemini`. Do not set `VITE_GEMINI_API_KEY`, `VITE_JWT_SECRET`, or any other secret on Vercel. `VITE_` variables are embedded in public frontend assets.
+   The production server refuses to start without a 32-character JWT secret, `DATABASE_URL`, a valid HTTPS frontend origin, and valid AI configuration. Do not set `VITE_GEMINI_API_KEY`, `VITE_JWT_SECRET`, or any other secret on Vercel. `VITE_` variables are embedded in public frontend assets.
 
    Production startup requires `CLIENT_URL`, so set the final Vercel origin before the first Render start. If Vercel has not assigned it yet, create/deploy the Vercel project first to obtain the origin; its API actions will not work until `VITE_API_URL` is configured in the next section.
 5. After the first successful deploy, set `ADMIN_EMAIL` and a unique `ADMIN_PASSWORD` (at least 12 characters) for the one-time bootstrap, then open the Render Shell in the `server` root and run `npm run db:bootstrap-admin`. Remove the `ADMIN_PASSWORD` environment variable afterward. Public registration creates student accounts only. The built-in `demo@nexora.ai` / `password123` demo login is disabled in production.
@@ -86,10 +86,10 @@ This SQLite arrangement is suitable for a single Render instance. Do not scale t
 ### Authentication, uploads, backups, and restoration
 
 - The existing client sends short-lived bearer tokens in the `Authorization` header and stores them in local/session storage; it does not use cross-origin cookies. CORS permits only configured origins, and production disables the localhost development origins. Keep both deployed URLs on HTTPS.
-- Resume uploads are signature-checked, parsed from a private temporary directory, then retained as SQLite BLOBs on the mounted disk until the authenticated user deletes them. Downloads and deletion are owner-checked API operations; files are never served from a public static directory. The extracted resume text and analysis are also saved in SQLite. Deleting an original upload does not delete its extracted text/report, and off-disk backups retain their copied data until those backups expire. Existing original files deleted before this migration cannot be recovered. Project evidence currently persists as user-owned metadata/URLs; binary project attachments are not implemented.
-- `npm run db:backup` creates a consistent SQLite backup in `BACKUP_DIR` (the Render volume's `/var/data/backups` in the blueprint), including retained resume files. Take scheduled backups and copy them off the Render disk to encrypted, access-controlled storage; a backup kept only on the same disk will not protect against disk loss. The current backup command is manual, not a scheduled backup service.
-- To restore, stop/maintenance the API so no process is using the database, put the chosen backup on the mounted disk, then from the `server` directory run `npm run db:restore -- /var/data/backups/<backup-file>.sqlite`. Restart the service and verify `/api/health`, restored user data, and an authorized resume download. The restore script replaces the database and is intentionally destructive; verify the backup and destination first.
-- Migrations use additive `CREATE TABLE IF NOT EXISTS` and guarded column additions. Render runs the idempotent `db:migrate` command on the same runtime instance immediately before each app start; keep an off-disk backup before application/schema upgrades and run `npm run db:check` after migrations when operating the service manually.
+- Resume uploads are signature-checked, parsed from a private temporary directory, then retained as PostgreSQL `BYTEA` data until the authenticated user deletes them. Downloads and deletion are owner-checked API operations; files are never served from a public static directory. The extracted resume text and analysis are also saved in PostgreSQL. Project evidence currently persists as user-owned metadata/URLs; binary project attachments are not implemented.
+- `npm run db:backup` creates a JSON backup, including retained resume bytes. The command is manual; copy backups off Render to encrypted, access-controlled storage because service-local files are ephemeral.
+- To restore, stop the API, verify the backup and destination, then run `npm run db:restore -- <backup-file.json>` from `server/`. Restore replaces the target database. Restart and verify `/api/health` and authorized data access.
+- The schema initializer uses idempotent PostgreSQL DDL and seeds. Render runs `db:migrate` immediately before app startup; keep an off-site backup before schema upgrades and run `npm run db:check` for manual verification.
 
 ### Post-deployment verification checklist
 
@@ -113,7 +113,7 @@ This SQLite arrangement is suitable for a single Render instance. Do not scale t
 - Password reset tokens expire after 30 minutes and are single use. Email delivery is not integrated. Set `RESET_DEMO_ENABLED=true` only for local non-production demos; production startup rejects this setting.
 - Configure `CLIENT_URL` as a comma-separated allowlist of exact frontend origins.
 - Never place `GEMINI_API_KEY` or `JWT_SECRET` in client code or build variables.
-- Resume uploads are limited to 5 MB and validated by MIME type and file signature. Temporary upload copies are removed after processing; originals persist in SQLite until the owner deletes them.
+- Resume uploads are limited to 5 MB and validated by MIME type and file signature. Temporary upload copies are removed after processing; originals persist in PostgreSQL until the owner deletes them.
 - Original uploads are never served publicly; downloads require an authenticated request for the owning account.
 - This project is suitable for local/MVP hardening, but it is not claimed as production-secure until HTTPS, secret-manager integration, SMTP delivery, refresh-token rotation, malware scanning, and external security testing are deployed.
 
@@ -140,7 +140,7 @@ npm run test:watch
 npm run db:check
 ```
 
-Backend tests use a dedicated `server/data/vitest.sqlite` database, Vitest and Supertest. The database is deleted and recreated around tests and is never the real development database.
+Backend tests use an isolated in-memory PostgreSQL-compatible `pg-mem` database, Vitest and Supertest. They do not connect to the configured Neon database.
 
 From `client/`:
 
@@ -173,5 +173,5 @@ This account is provisioned only when used in non-production mode; production re
 
 ## Stack
 - React, Vite, Recharts, Lucide React
-- Express, JWT, bcrypt, Helmet, rate limiting
-- Optional MongoDB/Mongoose and Gemini provider integration
+- Express, PostgreSQL (`pg`), JWT, bcrypt, Helmet, rate limiting
+- Gemini REST API integration; legacy optional MongoDB/Mongoose code is not used for app persistence

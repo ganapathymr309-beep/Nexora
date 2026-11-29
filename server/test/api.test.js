@@ -712,15 +712,24 @@ describe('Nexora API automated tests', () => {
   })
 
   it('uses controlled mock failure handling for AI integration', async () => {
+    const previousKey = process.env.GEMINI_API_KEY
+    const previousProvider = process.env.AI_PROVIDER
     process.env.GEMINI_API_KEY = 'test-gemini-api-key-for-controlled-provider-test'
+    process.env.AI_PROVIDER = 'gemini'
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('provider unavailable')))
-    const { response } = await register({ label: 'ai-failure' })
-    const result = await request(app).post('/api/copilot')
-      .set(authHeader(response.body.token)).send({ message: 'Help me prepare.' })
-    expect(result.status).toBe(200)
-    expect(result.body.mode).toBe('demo-fallback')
-    delete process.env.GEMINI_API_KEY
-    vi.unstubAllGlobals()
+    try {
+      const { response } = await register({ label: 'ai-failure' })
+      const result = await request(app).post('/api/copilot')
+        .set(authHeader(response.body.token)).send({ message: 'Help me prepare.' })
+      expect(result.status).toBe(200)
+      expect(result.body.mode).toBe('demo-fallback')
+    } finally {
+      vi.unstubAllGlobals()
+      if (previousKey === undefined) delete process.env.GEMINI_API_KEY
+      else process.env.GEMINI_API_KEY = previousKey
+      if (previousProvider === undefined) delete process.env.AI_PROVIDER
+      else process.env.AI_PROVIDER = previousProvider
+    }
   })
 
   it('uses the server-only Gemini key and current model for a successful contextual Copilot response', async () => {

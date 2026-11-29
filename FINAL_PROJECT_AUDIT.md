@@ -1,7 +1,9 @@
 # Nexora Final Project Audit
 
 **Audit date:** 2026-11-28  
-**Overall status:** Core student workflows are implemented and locally verified. Automated checks pass. The app is prepared for deployment, but is **not deployed** and is **not certified production-secure**.
+**Status at time of audit:** Core student workflows were implemented and locally verified. Automated checks passed. The app was prepared for deployment, but was **not deployed** and was **not certified production-secure**.
+
+> Historical snapshot: this report describes the pre-PostgreSQL SQLite state and its deployment status on 2026-11-28. The backend has since migrated to PostgreSQL; use the current setup in [README.md](README.md) for database and deployment instructions. The workflow findings below remain historical, not a current hosted-service verification.
 
 ## Scope and verification approach
 

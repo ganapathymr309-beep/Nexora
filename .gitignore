@@ -3,6 +3,7 @@
 server/data/*.sqlite
 server/data/*.sqlite-shm
 server/data/*.sqlite-wal
+server/backups/
 server/uploads/*
 client/node_modules/
 client/dist/

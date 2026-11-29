@@ -14,12 +14,14 @@ services:
         generateValue: true
       - key: DATABASE_URL
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
       - key: UPLOAD_TEMP_DIR
         value: /tmp/nexora-uploads
       - key: RESET_DEMO_ENABLED
         value: "false"
       - key: AI_PROVIDER
-        value: demo
+        value: gemini
       - key: GEMINI_MODEL
         value: gemini-4-hydrogen
       - key: CLIENT_URL
