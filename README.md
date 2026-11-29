@@ -175,3 +175,7 @@ This account is provisioned only when used in non-production mode; production re
 - React, Vite, Recharts, Lucide React
 - Express, PostgreSQL (`pg`), JWT, bcrypt, Helmet, rate limiting
 - Gemini REST API integration; legacy optional MongoDB/Mongoose code is not used for app persistence
+Working Project Drive link 
+https://drive.google.com/file/d/1KGpEVpVYnENJwk534PS0g-Wz95Tc5RW0/view?usp=sharing
+Online vercel link
+nexora-neon-five.vercel.app
