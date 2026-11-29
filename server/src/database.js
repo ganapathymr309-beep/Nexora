@@ -146,6 +146,7 @@ database.exec(`
     status TEXT NOT NULL DEFAULT 'in_progress',
     priority TEXT NOT NULL DEFAULT 'medium',
     duration_minutes INTEGER NOT NULL DEFAULT 45,
+    week_number INTEGER CHECK (week_number IS NULL OR week_number BETWEEN 1 AND 520),
     prerequisites_json TEXT NOT NULL DEFAULT '[]',
     completed_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -342,6 +343,9 @@ if (!columnExists('users', 'updated_at')) {
 if (!columnExists('interview_sessions', 'ai_mode')) {
   database.exec("ALTER TABLE interview_sessions ADD COLUMN ai_mode TEXT NOT NULL DEFAULT 'demo'")
 }
+if (!columnExists('roadmap_tasks', 'week_number')) {
+  database.exec('ALTER TABLE roadmap_tasks ADD COLUMN week_number INTEGER')
+}
 
 database.prepare('INSERT OR IGNORE INTO migrations (name) VALUES (?)')
   .run('001_initial_nexora_persistence')
@@ -349,6 +353,13 @@ database.prepare('INSERT OR IGNORE INTO migrations (name) VALUES (?)')
   .run('002_ai_reports_and_interview_mode')
 database.prepare('INSERT OR IGNORE INTO migrations (name) VALUES (?)')
   .run('003_private_resume_uploads')
+database.prepare('INSERT OR IGNORE INTO migrations (name) VALUES (?)')
+  .run('004_roadmap_week_schedule')
+const projectProgressMigration = '005_remove_synthetic_project_progress'
+if (!database.prepare('SELECT 1 FROM migrations WHERE name=?').get(projectProgressMigration)) {
+  database.prepare("UPDATE projects SET progress=0 WHERE status='in_progress' AND progress=10").run()
+  database.prepare('INSERT INTO migrations (name) VALUES (?)').run(projectProgressMigration)
+}
 
 function parseJson(value, fallback) {
   try { return value ? JSON.parse(value) : fallback } catch { return fallback }

@@ -82,6 +82,41 @@ describe('Nexora frontend workflows', () => {
     vi.unstubAllGlobals()
   })
 
+  it('renders and submits every server-provided assessment question', async () => {
+    localStorage.setItem('nexora-token','valid-test-token')
+    const questions = Array.from({length:5},(_,index)=>({
+      id:`question-${index+1}`,
+      prompt:`Assessment question ${index+1}`,
+      options:['Correct','Incorrect A','Incorrect B','Incorrect C']
+    }))
+    let submittedAnswers = null
+    vi.stubGlobal('fetch',vi.fn(async (url,options={})=>{
+      const path = new URL(url,window.location.origin).pathname
+      if(path==='/api/assessments/JavaScript/start') {
+        return {ok:true,status:200,json:async()=>({skill:'JavaScript',questions})}
+      }
+      if(path==='/api/assessments/JavaScript/submit') {
+        submittedAnswers=JSON.parse(options.body).answers
+        return {ok:true,status:200,json:async()=>({score:100,total:5,explanations:[]})}
+      }
+      const body=dashboardResponses[path] ?? []
+      return {ok:true,status:200,json:async()=>body}
+    }))
+    renderApp('/assessments')
+    await userEvent.click(await screen.findByRole('button',{name:'Begin assessment'}))
+    for(let index=1;index<=5;index+=1) {
+      expect(await screen.findByRole('heading',{name:`${index}. Assessment question ${index}`})).toBeTruthy()
+    }
+    for(const answer of screen.getAllByRole('button',{name:'Correct'})) {
+      await userEvent.click(answer)
+    }
+    await userEvent.click(screen.getByRole('button',{name:'Submit assessment'}))
+    expect(await screen.findByRole('heading',{name:'100%'})).toBeTruthy()
+    expect(submittedAnswers).toHaveLength(5)
+    expect(submittedAnswers.every(answer=>Number.isInteger(answer.answerIndex))).toBe(true)
+    vi.unstubAllGlobals()
+  })
+
   it('saves project evidence through the project submission endpoint', async () => {
     localStorage.setItem('nexora-token','valid-test-token')
     let projectStarted = false
@@ -227,6 +262,33 @@ describe('Nexora frontend workflows', () => {
     expect(await screen.findByText('Gemini')).toBeTruthy()
     expect(screen.getByText('Your responses favor exploratory problem solving.')).toBeTruthy()
     expect(screen.getByText(/Analysis mode: Gemini/)).toBeTruthy()
+    vi.unstubAllGlobals()
+  })
+
+  it('saves study hours and learning duration in profile settings', async () => {
+    localStorage.setItem('nexora-token','valid-test-token')
+    let savedProfile = null
+    vi.stubGlobal('fetch', vi.fn(async (url, options={}) => {
+      const path = new URL(url,window.location.origin).pathname
+      if(path === '/api/profile' && options.method === 'PUT'){
+        savedProfile = JSON.parse(options.body)
+        return {ok:true,status:200,json:async()=>savedProfile}
+      }
+      if(path === '/api/profile'){
+        return {ok:true,status:200,json:async()=>({
+          name:'Test Learner',targetCareer:'Data Analyst',
+          studyHoursPerWeek:'',learningDurationWeeks:''
+        })}
+      }
+      return {ok:true,status:200,json:async()=>dashboardResponses[path] ?? []}
+    }))
+    renderApp('/settings')
+    await userEvent.type(await screen.findByLabelText('Available study hours per week'), '10')
+    await userEvent.type(screen.getByLabelText('Target learning duration in weeks'), '16')
+    await userEvent.click(screen.getByRole('button',{name:'Save changes'}))
+    expect(await screen.findByText('Profile settings saved.')).toBeTruthy()
+    expect(savedProfile.studyHoursPerWeek).toBe('10')
+    expect(savedProfile.learningDurationWeeks).toBe('16')
     vi.unstubAllGlobals()
   })
 })

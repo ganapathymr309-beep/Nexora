@@ -55,12 +55,63 @@ describe('modular Gemini provider', () => {
       const result = await ai.generate(task,context)
       expect(result.mode).toBe('ai')
       expect(result.model).toBe('gemini-4-hydrogen')
-      expect(result.data).toEqual(data)
+      const expected = task === 'roadmap'
+        ? { ...data, tasks:data.tasks.map(item=>({ ...item, week:12 })) }
+        : data
+      expect(result.data).toEqual(expected)
     }
     expect(fetchMock).toHaveBeenCalledTimes(Object.keys(validResponses).length)
     expect(fetchMock.mock.calls[0][0]).toContain('/models/gemini-4-hydrogen:generateContent')
     expect(fetchMock.mock.calls[0][1].headers['x-goog-api-key']).toBe(process.env.GEMINI_API_KEY)
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).generationConfig.responseMimeType).toBe('application/json')
+  })
+
+  it('uses saved CareerDNA preferences as contextual career recommendation input', async () => {
+    process.env.GEMINI_API_KEY = 'controlled-provider-key-for-test-only-123'
+    process.env.AI_PROVIDER = 'gemini'
+    const fetchMock = vi.fn(async (_url, options) => ({
+      ok:true,
+      json:async()=>({candidates:[{content:{parts:[{text:JSON.stringify(validResponses.careerRecommendations)}]}}]})
+    }))
+    vi.stubGlobal('fetch',fetchMock)
+    const careerPreferences = {
+      questions:['I enjoy solving complex problems','I prefer working with people'],
+      answers:[4,1]
+    }
+
+    await ai.generate('careerRecommendations',{
+      roles:[{id:'role-a',title:'Role A',requiredSkills:['JavaScript','SQL']}],
+      evidence:[{skill:'JavaScript',level:'SUPPORTED'}],
+      careerPreferences
+    })
+
+    const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body)
+    expect(requestBody.contents[0].parts[0].text).toContain(JSON.stringify(careerPreferences))
+  })
+
+  it('schedules roadmap tasks within weekly capacity across the requested duration', async () => {
+    const shortPlan = await ai.generate('roadmap',{
+      targetCareer:'Software Developer',
+      missingSkills:['JavaScript','React','SQL'],
+      profile:{studyHoursPerWeek:1,learningDurationWeeks:1}
+    })
+    expect(shortPlan.data.tasks).toHaveLength(1)
+    expect(shortPlan.data.tasks[0].week).toBe(1)
+    expect(shortPlan.data.tasks[0].duration).toBeLessThanOrEqual(60)
+
+    const longerPlan = await ai.generate('roadmap',{
+      targetCareer:'Data Analyst',
+      missingSkills:['SQL','Python','Statistics','Excel'],
+      profile:{studyHoursPerWeek:8,learningDurationWeeks:4}
+    })
+    expect(longerPlan.data.tasks).toHaveLength(4)
+    expect(longerPlan.data.tasks.map(task=>task.week)).toEqual([1,2,3,4])
+    const weeklyLoad = longerPlan.data.tasks.reduce((loads,task)=>{
+      loads[task.week]=(loads[task.week]||0)+task.duration
+      return loads
+    },{})
+    expect(Object.values(weeklyLoad).every(total=>total<=480)).toBe(true)
+    expect(longerPlan.data.tasks.every(task=>task.duration===120)).toBe(true)
   })
 
   it('labels missing credentials as demo and does not call an external provider', async () => {

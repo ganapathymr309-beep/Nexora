@@ -25,10 +25,8 @@ services:
       - key: RESET_DEMO_ENABLED
         value: "false"
       - key: AI_PROVIDER
-        value: gemini
+        value: demo
       - key: GEMINI_MODEL
         value: gemini-4-hydrogen
-      - key: GEMINI_API_KEY
-        sync: false
       - key: CLIENT_URL
         sync: false

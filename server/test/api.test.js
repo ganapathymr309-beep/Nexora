@@ -177,11 +177,15 @@ describe('Nexora API automated tests', () => {
     const update = await request(app).put('/api/profile').set(headers).send({
       name: 'Updated Student',
       college: 'Updated University',
-      completion: 150
+      completion: 150,
+      studyHoursPerWeek: 12,
+      learningDurationWeeks: 16
     })
     expect(update.status).toBe(200)
     expect(update.body.name).toBe('Updated Student')
     expect(update.body.completion).toBe(100)
+    expect(update.body.studyHoursPerWeek).toBe(12)
+    expect(update.body.learningDurationWeeks).toBe(16)
   })
 
   it('persists CareerDNA answers', async () => {
@@ -213,7 +217,11 @@ describe('Nexora API automated tests', () => {
     const headers = authHeader(response.body.token)
     await request(app).put('/api/profile').set(headers).send({ targetCareer:'Software Developer' })
     await request(app).post('/api/assessments/JavaScript/submit').set(headers).send({
-      answers:[{questionId:'q1',answerIndex:0},{questionId:'q2',answerIndex:1}]
+      answers:[
+        {questionId:'q1',answerIndex:0},{questionId:'q2',answerIndex:1},
+        {questionId:'q3',answerIndex:0},{questionId:'q4',answerIndex:1},
+        {questionId:'q5',answerIndex:2}
+      ]
     })
     const result = await request(app).post('/api/careers/recommendations').set(headers)
     expect(result.status).toBe(200)
@@ -224,6 +232,46 @@ describe('Nexora API automated tests', () => {
     const other = await register({label:'other-ai-owner'})
     expect(await request(app).get('/api/ai/reports/careerRecommendations')
       .set(authHeader(other.response.body.token)).then(response=>response.body)).toBeNull()
+  })
+
+  it('uses a student\'s saved preference answers in live career recommendation context', async () => {
+    const { response } = await register({label:'career-preferences'})
+    const headers = authHeader(response.body.token)
+    await request(app).post('/api/career-dna').set(headers).send({answers:[4,1,1,1]})
+
+    const previousKey=process.env.GEMINI_API_KEY
+    const previousProvider=process.env.AI_PROVIDER
+    const providerResponse={
+      recommendations:[{
+        careerId:'software-developer',
+        title:'Software Developer',
+        rationale:'Saved evidence and preferences support exploring this role.',
+        matchingSkills:[],
+        gaps:['JavaScript','Data Structures','Git','React','SQL']
+      }]
+    }
+    const fetchMock=vi.fn(async(_url,options)=>{
+      const requestBody=JSON.parse(options.body)
+      const prompt=requestBody.contents[0].parts[0].text
+      expect(prompt).toContain('"answers":[4,1,1,1]')
+      expect(prompt).toContain('I enjoy solving complex problems')
+      return {ok:true,json:async()=>({candidates:[{content:{parts:[{text:JSON.stringify(providerResponse)}]}}]})}
+    })
+    process.env.GEMINI_API_KEY='controlled-provider-key-for-test-only-123'
+    process.env.AI_PROVIDER='gemini'
+    vi.stubGlobal('fetch',fetchMock)
+    try {
+      const result=await request(app).post('/api/careers/recommendations').set(headers)
+      expect(result.status).toBe(200)
+      expect(result.body.mode).toBe('ai')
+      expect(fetchMock).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+      if(previousKey===undefined) delete process.env.GEMINI_API_KEY
+      else process.env.GEMINI_API_KEY=previousKey
+      if(previousProvider===undefined) delete process.env.AI_PROVIDER
+      else process.env.AI_PROVIDER=previousProvider
+    }
   })
 
   it('compares only selected catalogue careers and persists the comparison', async () => {
@@ -250,6 +298,14 @@ describe('Nexora API automated tests', () => {
   it('generates and saves skill-gap and HireReady advice without inventing a readiness score', async () => {
     const { response } = await register({ label:'readiness-ai' })
     const headers = authHeader(response.body.token)
+    await request(app).put('/api/profile').set(headers).send({targetCareer:'Data Analyst'})
+    await request(app).post('/api/assessments/SQL/submit').set(headers).send({
+      answers:[
+        {questionId:'s1',answerIndex:0},{questionId:'s2',answerIndex:1},
+        {questionId:'s3',answerIndex:0},{questionId:'s4',answerIndex:2},
+        {questionId:'s5',answerIndex:1}
+      ]
+    })
     const reportCount = () => store.database.prepare(
       'SELECT COUNT(*) AS count FROM skill_gap_reports WHERE user_id=?'
     ).get(response.body.user.id).count
@@ -260,33 +316,101 @@ describe('Nexora API automated tests', () => {
     const readiness = await request(app).post('/api/readiness/analyse').set(headers)
     expect(gaps.status).toBe(200)
     expect(gaps.body.mode).toBe('demo')
+    expect(gaps.body.data.gaps.some(gap=>gap.skill==='SQL')).toBe(false)
+    expect(gaps.body.data.gaps.some(gap=>gap.skill==='Python')).toBe(true)
     expect(readiness.status).toBe(200)
     expect(readiness.body.data.summary).toContain('not enough saved evidence')
     expect((await request(app).get('/api/readiness').set(headers)).body.score.value).toBeNull()
     expect(reportCount()).toBe(1)
   })
 
+  it('measures career-preparation progress from saved resume and portfolio milestones', async () => {
+    const { response } = await register({label:'preparation-milestones'})
+    const headers=authHeader(response.body.token)
+    const initial=await request(app).get('/api/readiness').set(headers)
+    expect(initial.body.categories.careerPreparation).toBeNull()
+
+    const resume=await request(app).post('/api/resume/analyse').set(headers)
+      .send({text:'Built a small application and documented the work.'})
+    expect(resume.status).toBe(200)
+    const afterResume=await request(app).get('/api/readiness').set(headers)
+    expect(afterResume.body.categories.careerPreparation).toBe(33)
+
+    const emptyPortfolioProject=await request(app).put('/api/portfolio').set(headers).send({
+      projects:[{title:'  '}]
+    })
+    expect(emptyPortfolioProject.status).toBe(400)
+    expect((await request(app).get('/api/readiness').set(headers))
+      .body.categories.careerPreparation).toBe(33)
+
+    await request(app).put('/api/portfolio').set(headers).send({
+      introduction:'Student developer',
+      projects:[{title:'Application project',description:'Saved work'}]
+    })
+    const completed=await request(app).get('/api/readiness').set(headers)
+    expect(completed.body.categories.careerPreparation).toBe(100)
+  })
+
   it('generates roadmap tasks, persists them, and marks them as uncompleted', async () => {
     const { response } = await register({ label:'ai-roadmap' })
     const headers = authHeader(response.body.token)
-    await request(app).put('/api/profile').set(headers).send({ targetCareer:'Data Analyst' })
+    await request(app).put('/api/profile').set(headers).send({
+      targetCareer:'Data Analyst',
+      studyHoursPerWeek:8,
+      learningDurationWeeks:6
+    })
     const generated = await request(app).post('/api/roadmap/generate').set(headers)
     expect(generated.status).toBe(200)
     expect(generated.body.mode).toBe('demo')
     expect(generated.body.tasks.length).toBeGreaterThan(0)
+    expect(generated.body.tasks.every(task=>task.duration<=480&&task.week>=1&&task.week<=6)).toBe(true)
+    expect(generated.body.data.summary).toContain('6 week')
+    expect(generated.body.data.summary).toContain('8 study hour')
     expect(generated.body.tasks.every(task=>task.status==='in_progress')).toBe(true)
+    const weeklyLoad = generated.body.tasks.reduce((loads,task)=>{
+      loads[task.week]=(loads[task.week]||0)+task.duration
+      return loads
+    },{})
+    expect(Object.values(weeklyLoad).every(total=>total<=480)).toBe(true)
     const saved = await request(app).get('/api/roadmap').set(headers)
     expect(saved.body.some(task=>task.name===generated.body.tasks[0].name)).toBe(true)
+    expect(saved.body.find(task=>task.name===generated.body.tasks[0].name).week).toBe(generated.body.tasks[0].week)
+  })
+
+  it('fits a short roadmap to its saved weekly time budget and duration', async () => {
+    const { response } = await register({ label:'short-roadmap' })
+    const headers = authHeader(response.body.token)
+    await request(app).put('/api/profile').set(headers).send({
+      targetCareer:'Software Developer',
+      studyHoursPerWeek:1,
+      learningDurationWeeks:1
+    })
+    const generated = await request(app).post('/api/roadmap/generate').set(headers)
+    expect(generated.status).toBe(200)
+    expect(generated.body.tasks).toHaveLength(1)
+    expect(generated.body.tasks[0].week).toBe(1)
+    expect(generated.body.tasks[0].duration).toBeLessThanOrEqual(60)
   })
 
   it('generates project ideas and contextual mentor responses without claiming source inspection', async () => {
     const { response } = await register({ label:'ai-project' })
     const headers = authHeader(response.body.token)
+    await request(app).put('/api/profile').set(headers).send({ targetCareer:'Data Analyst' })
+    await request(app).post('/api/assessments/SQL/submit').set(headers).send({
+      answers:[
+        {questionId:'s1',answerIndex:0},{questionId:'s2',answerIndex:1},
+        {questionId:'s3',answerIndex:0},{questionId:'s4',answerIndex:2},
+        {questionId:'s5',answerIndex:1}
+      ]
+    })
     const ideas = await request(app).post('/api/projects/recommendations').set(headers)
     const mentor = await request(app).post('/api/projects/mentor').set(headers)
       .send({ projectTitle:'Job Application Tracker',question:'How should I plan the data model?' })
     expect(ideas.status).toBe(200)
     expect(ideas.body.mode).toBe('demo')
+    expect(ideas.body.data.recommendations.every(item=>
+      item.difficulty==='Beginner'&&item.skills.every(skill=>['Python','Statistics','Excel'].includes(skill))
+    )).toBe(true)
     expect(mentor.body.mode).toBe('demo')
     expect(mentor.body.data.caveat).toContain('no project files')
     expect((await request(app).get('/api/ai/reports/projectMentor').set(headers)).body).not.toBeNull()
@@ -351,7 +475,7 @@ describe('Nexora API automated tests', () => {
     const headers = authHeader(response.body.token)
     const start = await request(app).post('/api/assessments/JavaScript/start').set(headers)
     expect(start.status).toBe(200)
-    expect(start.body.questions).toHaveLength(2)
+    expect(start.body.questions).toHaveLength(5)
     expect(JSON.stringify(start.body)).not.toContain('"answer"')
   })
 
@@ -361,14 +485,63 @@ describe('Nexora API automated tests', () => {
     const submitted = await request(app).post('/api/assessments/JavaScript/submit').set(headers).send({
       answers: [
         { questionId: 'q1', answerIndex: 0 },
-        { questionId: 'q2', answerIndex: 1 }
+        { questionId: 'q2', answerIndex: 1 },
+        { questionId: 'q3', answerIndex: 0 },
+        { questionId: 'q4', answerIndex: 1 },
+        { questionId: 'q5', answerIndex: 2 }
       ]
     })
     expect(submitted.status).toBe(200)
     expect(submitted.body.score).toBe(100)
+    expect(submitted.body.total).toBe(5)
     const history = await request(app).get('/api/assessments/history').set(headers)
     expect(history.status).toBe(200)
     expect(history.body).toHaveLength(1)
+  })
+
+  it('supports multiple meaningful skill assessments and adds verified evidence', async () => {
+    const { response } = await register({ label: 'assessment-catalogue' })
+    const headers = authHeader(response.body.token)
+    const start = await request(app).post('/api/assessments/SQL/start').set(headers)
+    expect(start.status).toBe(200)
+    expect(start.body.skill).toBe('SQL')
+    expect(start.body.questions).toHaveLength(5)
+    const submitted = await request(app).post('/api/assessments/SQL/submit').set(headers).send({
+      answers: [
+        { questionId: 's1', answerIndex: 0 },
+        { questionId: 's2', answerIndex: 1 },
+        { questionId: 's3', answerIndex: 0 },
+        { questionId: 's4', answerIndex: 2 },
+        { questionId: 's5', answerIndex: 1 }
+      ]
+    })
+    expect(submitted.status).toBe(200)
+    expect(submitted.body.score).toBe(100)
+    const twin = await request(app).get('/api/twin').set(headers)
+    expect(twin.body.evidence.some(item=>item.skill==='SQL'&&item.level==='VERIFIED')).toBe(true)
+  })
+
+  it('upgrades existing seeded assessment question sets without losing stored attempts', async () => {
+    const { response } = await register({label:'assessment-upgrade'})
+    const headers=authHeader(response.body.token)
+    const oldQuestionSet=[
+      {id:'q1',prompt:'Old question one?',options:['A','B','C','D'],answer:0,explanation:'Old explanation.'},
+      {id:'q2',prompt:'Old question two?',options:['A','B','C','D'],answer:1,explanation:'Old explanation.'}
+    ]
+    store.database.prepare('UPDATE assessments SET questions_json=? WHERE skill=?')
+      .run(JSON.stringify(oldQuestionSet),'JavaScript')
+    store.database.prepare(`
+      INSERT INTO assessment_attempts
+      (id,user_id,assessment_id,skill,score,answers_json,explanations_json,correct_count,total_count,passed,submitted_at)
+      VALUES ('preserved-attempt',?,?,?,100,'[]','[]',2,2,1,CURRENT_TIMESTAMP)
+    `).run(response.body.user.id,'assessment-javascript','JavaScript')
+
+    const start=await request(app).post('/api/assessments/JavaScript/start').set(headers)
+    expect(start.status).toBe(200)
+    expect(start.body.questions).toHaveLength(5)
+    expect(start.body.questions.some(question=>question.id==='q5')).toBe(true)
+    expect((await request(app).get('/api/assessments/history').set(headers)).body)
+      .toHaveLength(1)
   })
 
   it('rejects malformed assessment submissions', async () => {
@@ -385,9 +558,23 @@ describe('Nexora API automated tests', () => {
       .set(headers).send({ title: 'Job Application Tracker' })
     expect(started.status).toBe(200)
     expect(started.body.status).toBe('in_progress')
+    expect(started.body.progress).toBe(0)
+    const emptyEvidence=await request(app).post('/api/projects/job-tracker/evidence')
+      .set(headers).send({})
+    expect(emptyEvidence.status).toBe(400)
+    const afterEmptyEvidence=(await request(app).get('/api/projects').set(headers)).body[0]
+    expect(afterEmptyEvidence.status).toBe('in_progress')
+    expect(afterEmptyEvidence.progress).toBe(0)
     const evidence = await request(app).post('/api/projects/job-tracker/evidence')
       .set(headers).send({ github: 'https://github.com/test/project', documentation: 'README' })
     expect(evidence.status).toBe(201)
+    const submitted=(await request(app).get('/api/projects').set(headers)).body[0]
+    expect(submitted.status).toBe('submitted')
+    expect(submitted.progress).toBe(100)
+    const continued=await request(app).post('/api/projects/job-tracker/start')
+      .set(headers).send({title:'Job Application Tracker'})
+    expect(continued.body.status).toBe('submitted')
+    expect(continued.body.progress).toBe(100)
   })
 
   it('rejects project evidence before project creation', async () => {
@@ -403,7 +590,11 @@ describe('Nexora API automated tests', () => {
     await request(app).post('/api/projects/job-tracker/start').set(headers).send({})
     await request(app).post('/api/projects/job-tracker/evidence').set(headers).send({ github: 'https://github.com/test/project' })
     await request(app).post('/api/assessments/JavaScript/submit').set(headers).send({
-      answers: [{ questionId:'q1', answerIndex:0 }, { questionId:'q2', answerIndex:1 }]
+      answers: [
+        { questionId:'q1', answerIndex:0 }, { questionId:'q2', answerIndex:1 },
+        { questionId:'q3', answerIndex:0 }, { questionId:'q4', answerIndex:1 },
+        { questionId:'q5', answerIndex:2 }
+      ]
     })
     const twin = await request(app).get('/api/twin').set(headers)
     expect(twin.status).toBe(200)
@@ -610,6 +801,9 @@ describe('Nexora API automated tests', () => {
     for (const name of ['users','student_profiles','roadmaps','roadmap_tasks','assessment_attempts','interview_sessions','portfolios','notifications','auth_sessions','password_reset_tokens','ai_reports']) {
       expect(tables).toContain(name)
     }
+    expect(store.database.prepare('PRAGMA table_info(roadmap_tasks)').all().some(column=>column.name==='week_number')).toBe(true)
+    expect(store.database.prepare('SELECT name FROM migrations WHERE name=?').get('004_roadmap_week_schedule')).toBeTruthy()
+    expect(store.database.prepare('SELECT name FROM migrations WHERE name=?').get('005_remove_synthetic_project_progress')).toBeTruthy()
   })
 
   it('preserves roadmap data after a SQLite database reopening', () => {

@@ -108,7 +108,7 @@ The audited browser session used `AI_PROVIDER=demo`. A production-shaped startup
 
 ### Backend
 
-Use the root `.env.example` as a local template; keep real values in `server/.env` locally and in the host’s secret/environment settings in deployment.
+Use `server/.env.example` as the backend template and `client/.env.example` as the frontend template. Keep API keys and credentials in `server/.env` locally and in the host’s secret/environment settings in deployment.
 
 | Variable | Purpose |
 |---|---|
@@ -127,12 +127,12 @@ Use the root `.env.example` as a local template; keep real values in `server/.en
 
 ### Frontend
 
-`VITE_API_URL` is the public API base URL, e.g. `https://<render-service>.onrender.com/api`. Do not put credentials or API keys in `VITE_` variables.
+`VITE_API_URL` is the public API base URL. Use `/api` locally (the Vite development proxy forwards it to the backend), or `https://<render-service>.onrender.com/api` when deploying. Do not put credentials or API keys in `VITE_` variables.
 
 ## Run locally
 
 1. Install dependencies with `npm ci` in both `server/` and `client/`.
-2. Copy `.env.example` to `server/.env`; generate a unique `JWT_SECRET` with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
+2. Copy `server/.env.example` to `server/.env` and `client/.env.example` to `client/.env`; generate a unique `JWT_SECRET` with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
 3. In `server/`, run `npm run db:migrate`, then `npm run dev`.
 4. In `client/`, run `npm run dev`; open `http://localhost:5173`.
 5. To use real Gemini, set `AI_PROVIDER=gemini` and a valid `GEMINI_API_KEY` in the backend environment. Without a key, use clearly labeled demo output.
@@ -141,8 +141,8 @@ Use the root `.env.example` as a local template; keep real values in `server/.en
 
 Deployment is prepared, not completed:
 
-1. Deploy the backend using [`render.yaml`](render.yaml) with the persistent disk mounted at `/var/data`, `ACCOUNTS_DB_PATH=/var/data/accounts.sqlite`, and `UPLOAD_TEMP_DIR=/tmp/nexora-uploads`.
-2. Configure all backend variables in Render. Set `CLIENT_URL` to the exact HTTPS Vercel origin before the first production startup. Set Gemini credentials only in Render.
+1. Deploy the backend using [`render.yaml`](render.yaml) with the persistent disk mounted at `/var/data`, `ACCOUNTS_DB_PATH=/var/data/accounts.sqlite`, and `UPLOAD_TEMP_DIR=/tmp/nexora-uploads`. Staging is configured for labelled demo AI responses and does not require a Gemini key.
+2. Configure the backend variables in Render. Set `CLIENT_URL` to the exact HTTPS Vercel origin before the first production startup. Add a Gemini secret and switch `AI_PROVIDER` to `gemini` only when enabling live AI later.
 3. Deploy the frontend from the `client/` root on Vercel with `npm ci`, `npm run build`, output `dist`, and `VITE_API_URL=https://<render-service>.onrender.com/api`.
 4. Bootstrap an admin from the Render Shell with temporary `ADMIN_EMAIL` and `ADMIN_PASSWORD` by running `npm run db:bootstrap-admin` from the backend root; then remove the password variable.
 5. Use the README post-deployment checklist. Verify HTTPS, health, CORS, registration/login/logout, uploads, AI mode, restart persistence, and backup restoration. No hosted deployment was performed during this audit.

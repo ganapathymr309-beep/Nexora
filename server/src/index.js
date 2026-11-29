@@ -108,6 +108,13 @@ const aiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit:30, standardHeader
 const uploadLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit:15, standardHeaders:true, legacyHeaders:false })
 app.use('/api/', apiLimiter)
 
+const careerPreferenceQuestions = [
+  'I enjoy solving complex problems',
+  'I prefer working with people',
+  'I am curious about how products are built',
+  'I like analysing patterns in data'
+]
+
 const careerCatalogue = [
   { id: 'software-developer', title: 'Software Developer', match: 92,
     requiredSkills: ['JavaScript', 'Data Structures', 'Git', 'React', 'SQL'],
@@ -117,7 +124,10 @@ const careerCatalogue = [
     description: 'Turn data into clear decisions and business insights.' },
   { id: 'ai-engineer', title: 'AI/ML Engineer', match: 84,
     requiredSkills: ['Python', 'Machine Learning', 'Math', 'PyTorch'],
-    description: 'Create systems that learn, reason, and automate tasks.' }
+    description: 'Create systems that learn, reason, and automate tasks.' },
+  { id: 'product-manager', title: 'Product Manager', match: 78,
+    requiredSkills: ['Research', 'Strategy', 'Communication', 'Analytics'],
+    description: 'Connect customer needs, teams, and business outcomes.' }
 ]
 
 function getStudentContext(userId) {
@@ -125,22 +135,59 @@ function getStudentContext(userId) {
   const evidence = repository.evidence.list(userId).slice(0,20).map(item => ({
     skill:item.skill, level:item.level, source:item.source, date:item.date
   }))
+  const levelScores = { CLAIMED:25, SUPPORTED:60, VERIFIED:100 }
+  const evidenceBySkill = new Map()
+  for (const item of evidence) {
+    const key = item.skill.toLowerCase()
+    evidenceBySkill.set(key, Math.max(evidenceBySkill.get(key) || 0, levelScores[item.level] || 0))
+  }
+  const skillLevels = [...evidenceBySkill.entries()].map(([skill, score]) => ({
+    skill,
+    score,
+    level: score >= 100 ? 'Advanced' : score >= 60 ? 'Intermediate' : 'Beginner'
+  }))
+  const overallEvidenceScore = skillLevels.length
+    ? Math.round(skillLevels.reduce((sum, item) => sum + item.score, 0) / skillLevels.length)
+    : 0
   const targetCareer = profile.targetCareer || ''
   const role = careerCatalogue.find(item => item.title === targetCareer)
   const targetSkills = role?.requiredSkills || []
+  const targetSkillLevels = targetSkills.map(skill => {
+    const score = evidenceBySkill.get(skill.toLowerCase()) || 0
+    return {
+      skill,
+      score,
+      level:score >= 80 ? 'Advanced' : score >= 40 ? 'Intermediate' : 'Beginner'
+    }
+  })
+  const roleEvidenceScore = targetSkillLevels.length
+    ? Math.round(targetSkillLevels.reduce((sum, item) => sum + item.score, 0) / targetSkillLevels.length)
+    : overallEvidenceScore
+  const overallSkillLevel = roleEvidenceScore >= 80
+    ? 'Advanced'
+    : roleEvidenceScore >= 40 ? 'Intermediate' : 'Beginner'
   const supported = new Set(evidence.filter(item => item.level !== 'CLAIMED').map(item => item.skill.toLowerCase()))
   const missingSkills = targetSkills.filter(skill => !supported.has(skill.toLowerCase()))
+  const careerDna = repository.careerDna.get(userId)
   return {
     profile:{
       targetCareer,
       college:profile.college || '',
       degree:profile.degree || '',
-      graduationYear:profile.graduationYear || ''
+      graduationYear:profile.graduationYear || '',
+      studyHoursPerWeek:profile.studyHoursPerWeek || null,
+      learningDurationWeeks:profile.learningDurationWeeks || null
     },
+    careerPreferences:careerDna
+      ? { questions:careerPreferenceQuestions, answers:careerDna.answers }
+      : null,
     targetCareer,
     targetSkills,
+    targetSkillLevels,
     missingSkills,
     evidence,
+    skillLevels,
+    overallSkillLevel,
     roadmap:repository.roadmap.listTasks(userId).slice(0,20),
     projects:repository.projects.list(userId).slice(0,10).map(item => ({
       id:item.id,title:item.title,status:item.status,progress:item.progress
@@ -354,11 +401,19 @@ app.get('/api/profile', auth, (req, res) => res.json(repository.profile.get(req.
 app.put('/api/profile', auth, (req, res) => {
   try {
     const allowed = {}
-    for (const key of ['name','college','degree','graduationYear','targetCareer','completion']) {
+    for (const key of ['name','college','degree','graduationYear','targetCareer','completion','studyHoursPerWeek','learningDurationWeeks']) {
       if (Object.prototype.hasOwnProperty.call(req.body, key)) {
-        allowed[key] = key === 'completion'
-          ? Math.max(0, Math.min(100, Number(req.body[key]) || 0))
-          : cleanText(req.body[key], key === 'name' ? 100 : 200)
+        if (key === 'completion') {
+          allowed[key] = Math.max(0, Math.min(100, Number(req.body[key]) || 0))
+        } else if (key === 'studyHoursPerWeek') {
+          const value = Number(req.body[key])
+          allowed[key] = Number.isFinite(value) ? Math.max(1, Math.min(80, Math.round(value))) : null
+        } else if (key === 'learningDurationWeeks') {
+          const value = Number(req.body[key])
+          allowed[key] = Number.isFinite(value) ? Math.max(1, Math.min(520, Math.round(value))) : null
+        } else {
+          allowed[key] = cleanText(req.body[key], key === 'name' ? 100 : 200)
+        }
       }
     }
     res.json(repository.profile.update(req.user.id, allowed))
@@ -417,10 +472,7 @@ app.post('/api/career-dna', auth, aiLimiter, async (req, res) => {
   }
   const result = await ai.generate('careerDna', {
     ...getStudentContext(req.user.id),
-    questions:[
-      'I enjoy solving complex problems','I prefer working with people',
-      'I am curious about how products are built','I like analysing patterns in data'
-    ],
+    questions:careerPreferenceQuestions,
     answers
   })
   repository.careerDna.save(req.user.id,answers,'Preference reflection',result.data.summary)
@@ -500,6 +552,9 @@ app.post('/api/projects/:id/evidence', auth, (req, res) => {
   const evidence = { url: cleanText(req.body.url, 500), screenshot: cleanText(req.body.screenshot, 500),
     github: cleanText(req.body.github, 500), documentation: cleanText(req.body.documentation, 500),
     submittedAt: new Date().toISOString() }
+  if (![evidence.url,evidence.screenshot,evidence.github,evidence.documentation].some(Boolean)) {
+    return res.status(400).json({ error:'Provide a project URL, screenshot reference, repository, or documentation as evidence.' })
+  }
   try {
     repository.projects.submitEvidence(req.user.id, req.params.id, evidence)
     repository.evidence.add(req.user.id, { skill:'React', level:'SUPPORTED',
@@ -725,7 +780,7 @@ app.put('/api/portfolio', auth, (req, res) => {
   if (Object.prototype.hasOwnProperty.call(req.body,'introduction')) updates.introduction = cleanText(req.body.introduction, 2000)
   if (Object.prototype.hasOwnProperty.call(req.body,'careerGoals')) updates.careerGoals = cleanText(req.body.careerGoals, 1000)
   if (Array.isArray(req.body.projects)) {
-    updates.projects = req.body.projects.slice(0,50).map(project => ({
+    const projects = req.body.projects.slice(0,50).map(project => ({
       id: typeof project.id === 'string' ? project.id.slice(0,100) : undefined,
       title: cleanText(project.title, 200),
       description: cleanText(project.description, 2000),
@@ -733,6 +788,10 @@ app.put('/api/portfolio', auth, (req, res) => {
         ? project.technologies.slice(0,30).map(item => cleanText(item,50)).filter(Boolean)
         : []
     }))
+    if (projects.some(project=>!project.title)) {
+      return res.status(400).json({error:'Each portfolio project must have a title.'})
+    }
+    updates.projects = projects
   }
   res.json(repository.portfolio.update(req.user.id, updates))
 })
@@ -809,7 +868,7 @@ app.use((error, req, res, next) => {
 app.use((req, res) => res.status(404).json({ error: 'API route not found' }))
 
 if (require.main === module) {
-  app.listen(port, () => console.log(`Nexora API listening on port ${port}`))
+  app.listen(port, '0.0.0.0', () => console.log(`Nexora API listening on port ${port}`))
 }
 
 module.exports = app

@@ -50,8 +50,8 @@ module.exports = (database, parseJson) => {
     },
     listTasks(userId) {
       return database.prepare(`
-        SELECT id,name,category,status,priority,duration_minutes AS duration
-        FROM roadmap_tasks WHERE user_id=? ORDER BY created_at
+        SELECT id,name,category,status,priority,duration_minutes AS duration,week_number AS week
+        FROM roadmap_tasks WHERE user_id=? ORDER BY COALESCE(week_number, 521),created_at
       `).all(userId)
     },
     updateTask(userId, taskId, updates) {
@@ -63,7 +63,7 @@ module.exports = (database, parseJson) => {
         UPDATE roadmap_tasks SET name=?,status=?,completed_at=?,updated_at=? WHERE id=? AND user_id=?
       `).run(name, status, status === 'completed' ? now() : null, now(), taskId, userId)
       return database.prepare(`
-        SELECT id,name,category,status,priority,duration_minutes AS duration
+        SELECT id,name,category,status,priority,duration_minutes AS duration,week_number AS week
         FROM roadmap_tasks WHERE id=? AND user_id=?
       `).get(taskId, userId)
     },
@@ -93,14 +93,14 @@ module.exports = (database, parseJson) => {
       const roadmapId = this.ensureRoadmap(userId)
       const insert = database.prepare(`
         INSERT INTO roadmap_tasks
-        (id,roadmap_id,user_id,name,category,status,priority,duration_minutes,prerequisites_json,completed_at,updated_at)
-        VALUES (?,?,?,?,?,'in_progress',?,?, '[]',NULL,?)
+        (id,roadmap_id,user_id,name,category,status,priority,duration_minutes,week_number,prerequisites_json,completed_at,updated_at)
+        VALUES (?,?,?,?,?,'in_progress',?,?,?, '[]',NULL,?)
       `)
       const transaction = database.transaction(() => tasks.map(task => {
         const taskId = id('task')
-        insert.run(taskId,roadmapId,userId,task.name,task.category,task.priority,task.duration,now())
+        insert.run(taskId,roadmapId,userId,task.name,task.category,task.priority,task.duration,task.week,now())
         return database.prepare(`
-          SELECT id,name,category,status,priority,duration_minutes AS duration
+          SELECT id,name,category,status,priority,duration_minutes AS duration,week_number AS week
           FROM roadmap_tasks WHERE id=? AND user_id=?
         `).get(taskId,userId)
       }))
@@ -251,10 +251,11 @@ module.exports = (database, parseJson) => {
       database.prepare(`
         INSERT INTO projects (id,user_id,project_key,title,status,difficulty,technologies_json,progress,project_json,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(user_id,project_key) DO UPDATE SET title=excluded.title,status='in_progress',
-          progress=CASE WHEN projects.progress < 10 THEN 10 ELSE projects.progress END,updated_at=excluded.updated_at
+        ON CONFLICT(user_id,project_key) DO UPDATE SET title=excluded.title,
+          status=CASE WHEN projects.status='submitted' THEN 'submitted' ELSE 'in_progress' END,
+          progress=projects.progress,updated_at=excluded.updated_at
       `).run(projectId, userId, projectKey, title || 'Job Application Tracker', 'in_progress',
-        'Intermediate', JSON.stringify(['React','Node.js','MongoDB']), 10, '{}', now())
+        'Intermediate', JSON.stringify(['React','Node.js','MongoDB']), 0, '{}', now())
       const row = database.prepare('SELECT * FROM projects WHERE user_id=? AND project_key=?').get(userId, projectKey)
       return { id: row.project_key, title: row.title, status: row.status, evidence: [], progress: row.progress }
     },
@@ -311,20 +312,56 @@ module.exports = (database, parseJson) => {
 
   const assessments = {
     ensure() {
-      database.prepare(`
+      const catalog = [
+        ['assessment-javascript','JavaScript',[
+          { id:'q1',prompt:'What does Array.map() return?',options:['A new array','The original array','A boolean','A value'],answer:0,explanation:'map creates a new array containing the mapped values.'},
+          { id:'q2',prompt:'Which method compares values without coercion?',options:['==','===','=','!=='],answer:1,explanation:'=== checks strict equality without coercion.'},
+          { id:'q3',prompt:'What does [1,2,3].filter(value => value > 1) return?',options:['[2,3]','[1]','true','3'],answer:0,explanation:'filter returns a new array containing each value that passes the predicate.'},
+          { id:'q4',prompt:'What does an async function return?',options:['A generator','A Promise','A callback','An event'],answer:1,explanation:'An async function always returns a Promise.'},
+          { id:'q5',prompt:'Which operation creates a new array with 4 appended?',options:['items.push(4)','items.sort()','items.concat(4)','items.reverse()'],answer:2,explanation:'concat returns a new array and leaves the original unchanged.'}
+        ]],
+        ['assessment-react','React',[
+          { id:'r1',prompt:'Which hook stores component state?',options:['useMemo','useState','useEffect','useRef'],answer:1,explanation:'useState creates state that a component can update and rerender.'},
+          { id:'r2',prompt:'How should a list item be identified in React?',options:['Using an index alone','Using a stable key','Using an event','Using inline CSS'],answer:1,explanation:'A stable key helps React identify list items across renders.'},
+          { id:'r3',prompt:'How does a parent normally pass data to a child component?',options:['Through props','Through the DOM','Through a CSS selector','Through a key'],answer:0,explanation:'Props pass values from a parent component to its child.'},
+          { id:'r4',prompt:'What should an event handler use to update React state?',options:['The setter returned by useState','Direct mutation of the state variable','A DOM query','A component key'],answer:0,explanation:'Use the state setter so React can schedule a render with the new value.'},
+          { id:'r5',prompt:'When does an effect with an empty dependency array normally run?',options:['After every render','Before the first render','After the initial render','Only on unmount'],answer:2,explanation:'An effect with no dependencies runs after the component first renders.'}
+        ]],
+        ['assessment-sql','SQL',[
+          { id:'s1',prompt:'Which clause filters joined or grouped rows?',options:['WHERE','ORDER BY','SELECT','LIMIT'],answer:0,explanation:'WHERE filters rows before grouping and selection.'},
+          { id:'s2',prompt:'Which JOIN keeps unmatched rows from the left table?',options:['INNER JOIN','LEFT JOIN','CROSS JOIN','RIGHT JOIN'],answer:1,explanation:'LEFT JOIN retains rows from the left table even when no right-table match exists.'},
+          { id:'s3',prompt:'Which expression counts every row, including rows with NULL values?',options:['COUNT(*)','COUNT(column)','SUM(*)','DISTINCT(*)'],answer:0,explanation:'COUNT(*) counts rows without requiring a particular column to be non-NULL.'},
+          { id:'s4',prompt:'Which clause filters groups after GROUP BY?',options:['WHERE','ORDER BY','HAVING','LIMIT'],answer:2,explanation:'HAVING filters grouped results after aggregation.'},
+          { id:'s5',prompt:'What is the safest way to include user input in a SQL query?',options:['Concatenate it into the SQL string','Use a parameterized query','Escape only spaces','Put it in a comment'],answer:1,explanation:'Parameterized queries separate data from SQL syntax and help prevent injection.'}
+        ]],
+        ['assessment-python','Python',[
+          { id:'p1',prompt:'Which structure stores unique values?',options:['List','Tuple','Set','Dictionary'],answer:2,explanation:'A set stores unique values.'},
+          { id:'p2',prompt:'Which keyword handles an exception?',options:['except','throw','catch','raise'],answer:0,explanation:'except handles an exception raised inside a try block.'},
+          { id:'p3',prompt:'Which is a valid list comprehension for squares of values in numbers?',options:['[x * x for x in numbers]','(x * x each numbers)','numbers.map(x => x*x)','{x*x: numbers}'],answer:0,explanation:'A list comprehension uses an expression followed by a for clause in brackets.'},
+          { id:'p4',prompt:'Which operator checks whether two values are equal?',options:['==','is','=','equals'],answer:0,explanation:'== compares values for equality; is checks object identity.'},
+          { id:'p5',prompt:'What does dictionary.get("missing", 0) return when the key is absent?',options:['KeyError','None always','False','0'],answer:3,explanation:'get returns the supplied default value when the key is absent.'}
+        ]]
+      ]
+      const insert = database.prepare(`
         INSERT OR IGNORE INTO assessments (id,skill,questions_json,pass_score)
         VALUES (?,?,?,70)
-      `).run('assessment-javascript', 'JavaScript', JSON.stringify([
-        { id:'q1',prompt:'What does Array.map() return?',options:['A new array','The original array','A boolean','A value'] },
-        { id:'q2',prompt:'Which method compares values without coercion?',options:['==','===','=','!=='] }
-      ]))
+      `)
+      const readQuestions = database.prepare('SELECT questions_json FROM assessments WHERE skill=?')
+      const updateQuestions = database.prepare('UPDATE assessments SET questions_json=? WHERE skill=?')
+      for (const [assessmentId, skill, questions] of catalog) {
+        insert.run(assessmentId, skill, JSON.stringify(questions))
+        const existing = parseJson(readQuestions.get(skill)?.questions_json, [])
+        if (existing.length < questions.length) {
+          updateQuestions.run(JSON.stringify(questions),skill)
+        }
+      }
     },
     start(skill) {
       this.ensure()
       const row = database.prepare('SELECT * FROM assessments WHERE skill=? COLLATE NOCASE').get(skill)
       if (!row) return null
       const questions = parseJson(row.questions_json, [])
-      const answers = [{ id:'q1',answer:0 },{ id:'q2',answer:1 }]
+      const answers = questions.map(question => ({ id:question.id,answer:question.answer }))
       const publicQuestions = questions.map(question => ({ id:question.id,prompt:question.prompt,options:question.options }))
       return { skill: row.skill, questions:publicQuestions, _answers:answers }
     },
@@ -332,9 +369,12 @@ module.exports = (database, parseJson) => {
       this.ensure()
       const row = database.prepare('SELECT * FROM assessments WHERE skill=? COLLATE NOCASE').get(skill)
       if (!row) throw new Error('Assessment not found.')
-      const answerKey = [{id:'q1',answer:0,explanation:'map creates a new array containing the mapped values.'},
-        {id:'q2',answer:1,explanation:'=== checks strict equality without coercion.'}]
       const questions = parseJson(row.questions_json, [])
+      const answerKey = questions.map(question => ({
+        id:question.id,
+        answer:question.answer,
+        explanation:question.explanation
+      }))
       if (submittedAnswers.length !== questions.length || submittedAnswers.some(item =>
         !item || !questions.some(question => question.id === item.questionId) ||
         !Number.isInteger(item.answerIndex) || item.answerIndex < 0 || item.answerIndex > 3)) {
@@ -602,6 +642,13 @@ module.exports = (database, parseJson) => {
         FROM interview_sessions WHERE user_id=?
       `).get(userId)
       const resume = resumes.get(userId)
+      const portfolioData = portfolio.get(userId)
+      const preparationMilestones = [
+        Boolean(resume),
+        Boolean(portfolioData.introduction?.trim()),
+        portfolioData.projects.length > 0
+      ]
+      const completedPreparationMilestones = preparationMilestones.filter(Boolean).length
       const profileData = profile.get(userId) || {}
       const targetCareer = database.prepare('SELECT id FROM careers WHERE title=?').get(profileData.targetCareer)
       const targetSkills = targetCareer ? database.prepare(`
@@ -613,7 +660,9 @@ module.exports = (database, parseJson) => {
         technical:targetSkills.length ? Math.round(alignedSkills/targetSkills.length*100) : null,
         projects:Number(projectSummary.total) ? Math.round(Number(projectSummary.submitted || 0)/Number(projectSummary.total)*100) : null,
         communication:Number(interviewSummary.total) ? Math.round(Number(interviewSummary.completed || 0)/Number(interviewSummary.total)*100) : null,
-        careerPreparation:resume ? 100 : null,
+        careerPreparation:completedPreparationMilestones
+          ? Math.round(completedPreparationMilestones / preparationMilestones.length * 100)
+          : null,
         roadmap:taskCount ? Math.round(completed/taskCount*100) : null,
         targetAlignment:evidenceList.length && targetSkills.length
           ? Math.round(targetSkills.filter(skill=>evidenceList.some(item=>item.skill.toLowerCase()===skill.toLowerCase())).length/targetSkills.length*100)

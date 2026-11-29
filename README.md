@@ -20,7 +20,7 @@ npm install
 npm run dev
 ```
 
-Copy the root `.env.example` to `server/.env` before starting the backend. Generate a local signing secret with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"` and put the result in `JWT_SECRET`; do not commit `.env`. Real account registration and login work locally using a SQLite account database stored at `server/data/accounts.sqlite` by default. Accounts and bcrypt password hashes persist across server restarts. Set `ACCOUNTS_DB_PATH` to choose another location.
+From the repository root, copy `server/.env.example` to `server/.env` and `client/.env.example` to `client/.env`. Put `GEMINI_API_KEY` and other credentials only in `server/.env`; the client environment file is for the public API URL only. Generate a local signing secret with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"` and put the result in `JWT_SECRET`. The `.env` files are ignored by Git and should never be committed. Real account registration and login work locally using a SQLite account database stored at `server/data/accounts.sqlite` by default. Accounts and bcrypt password hashes persist across server restarts. Set `ACCOUNTS_DB_PATH` to choose another location.
 
 Nexora uses one SQLite database as the permanent source of truth for accounts and application data, including profiles, CareerDNA data, careers, roadmaps, projects, assessments, interviews, resumes, portfolios, evidence, notifications and admin records. The database is initialized automatically on server startup and existing data is preserved.
 
@@ -66,12 +66,11 @@ This SQLite arrangement is suitable for a single Render instance. Do not scale t
    | `UPLOAD_TEMP_DIR` | `/tmp/nexora-uploads` |
    | `BACKUP_DIR` | `/var/data/backups` |
    | `CLIENT_URL` | Exact HTTPS Vercel origin, e.g. `https://nexora.example.com`; comma-separate any other exact HTTPS origins |
-   | `AI_PROVIDER` | `gemini` |
-   | `GEMINI_API_KEY` | Secret from Google AI Studio; store only in Render |
+   | `AI_PROVIDER` | `demo` for staging; no Gemini key is required |
    | `GEMINI_MODEL` | `gemini-4-hydrogen` (supported model ID; check Google's [current model list](https://ai.google.dev/gemini-api/docs/models) before changing it) |
    | `RESET_DEMO_ENABLED` | `false` |
 
-   The production server refuses to start without a 32-character JWT secret, an absolute SQLite path, a valid HTTPS frontend origin, and valid AI configuration. Do not set `VITE_GEMINI_API_KEY`, `VITE_JWT_SECRET`, or any other secret on Vercel. `VITE_` variables are embedded in public frontend assets.
+   The production server refuses to start without a 32-character JWT secret, an absolute SQLite path, a valid HTTPS frontend origin, and valid AI configuration. Staging uses labelled demo AI responses; when you are ready for live Gemini, add `GEMINI_API_KEY` as a Render secret and change `AI_PROVIDER` to `gemini`. Do not set `VITE_GEMINI_API_KEY`, `VITE_JWT_SECRET`, or any other secret on Vercel. `VITE_` variables are embedded in public frontend assets.
 
    Production startup requires `CLIENT_URL`, so set the final Vercel origin before the first Render start. If Vercel has not assigned it yet, create/deploy the Vercel project first to obtain the origin; its API actions will not work until `VITE_API_URL` is configured in the next section.
 5. After the first successful deploy, set `ADMIN_EMAIL` and a unique `ADMIN_PASSWORD` (at least 12 characters) for the one-time bootstrap, then open the Render Shell in the `server` root and run `npm run db:bootstrap-admin`. Remove the `ADMIN_PASSWORD` environment variable afterward. Public registration creates student accounts only. The built-in `demo@nexora.ai` / `password123` demo login is disabled in production.
@@ -101,7 +100,7 @@ This SQLite arrangement is suitable for a single Render instance. Do not scale t
 - [ ] From the deployed frontend, verify profile, roadmap, projects, assessments, interview, portfolio and notification reads/writes work.
 - [ ] Upload a valid resume; confirm analysis succeeds, the private file appears in Saved original resumes, and download/delete work.
 - [ ] Restart/redeploy and confirm the saved resume is still listed and downloadable; confirm deleting it removes it from the list.
-- [ ] Trigger an AI request and verify it reports `ai` mode; check provider quota/model access in Render logs without logging the key.
+- [ ] In staging, trigger an AI request and verify it reports `demo` mode. After configuring Gemini, verify `ai` mode and check provider quota/model access without logging the key.
 - [ ] Verify an unlisted origin is rejected by CORS and both public sites use HTTPS.
 - [ ] Create a database backup, copy it off the Render volume, and perform a restore test against a separate/staging service.
 - [ ] Review Render/Vercel logs for startup errors, CORS errors, rate-limit behavior and failed AI calls. Never paste secrets into logs or issue reports.
@@ -162,7 +161,7 @@ The authenticated sidebar becomes a keyboard-operable drawer below tablet widths
 
 Authenticated student screens load account-owned data through the shared frontend data provider. It uses `/api/profile`, `/api/twin`, `/api/readiness`, `/api/roadmap`, `/api/projects`, `/api/assessments/history`, `/api/interviews`, `/api/portfolio`, and `/api/notifications`; related screens refresh those resources after successful changes. A `401` clears the local access token and returns the user to authentication.
 
-Readiness categories are measured from persisted activity: technical readiness is verified target-role skills divided by target-role skills; project readiness is submitted projects divided by saved projects; communication is completed interviews divided by saved interview sessions; career preparation is available only after resume analysis; roadmap progress is completed tasks divided by saved tasks; and target alignment is target-role skills with any saved evidence divided by target-role skills. The aggregate is the average of available categories and is withheld until at least three categories and three evidence/activity items are available. That threshold counts saved evidence records, assessment attempts, submitted projects, and completed interviews. An unavailable category is not treated as zero, and an assessment average is displayed separately rather than added as another category. The score is a preparation summary, not an employment prediction. CareerTwin current skill levels map `CLAIMED`, `SUPPORTED`, and `VERIFIED` evidence to 25, 60, and 100 respectively, while curated role-catalogue guidance is explicitly labeled illustrative.
+Readiness categories are measured from persisted activity: technical readiness is verified target-role skills divided by target-role skills; project readiness is submitted projects divided by saved projects; communication is completed interviews divided by saved interview sessions; career preparation measures three saved milestones (resume analysis, portfolio introduction, and at least one portfolio project) and is unavailable until one is recorded; roadmap progress is completed tasks divided by saved tasks; and target alignment is target-role skills with any saved evidence divided by target-role skills. The aggregate is the average of available categories and is withheld until at least three categories and three evidence/activity items are available. That threshold counts saved evidence records, assessment attempts, submitted projects, and completed interviews. An unavailable category is not treated as zero, and an assessment average is displayed separately rather than added as another category. The score is a preparation summary, not an employment prediction. CareerTwin current skill levels map `CLAIMED`, `SUPPORTED`, and `VERIFIED` evidence to 25, 60, and 100 respectively, while curated role-catalogue guidance is explicitly labeled illustrative.
 
 CareerDNA preferences and resume-analysis results are account workflows; CareerDNA's reflection is derived from the user's saved responses and is not a scientific personality assessment. Public landing-page preview figures remain illustrative and are labeled sample-only; curated career catalogue suggestions are also not individualized fit scores.
 

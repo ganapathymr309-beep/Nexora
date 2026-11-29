@@ -37,7 +37,7 @@ const specs = {
     }
   },
   careerRecommendations: {
-    instruction: 'Recommend only roles from the supplied catalogue. Do not state unsupported fit percentages or invent qualifications.',
+    instruction: 'Recommend only roles from the supplied catalogue. Use saved preference answers as interests, not as evidence of ability; balance them with the student\'s saved skills and current target. Do not state unsupported fit percentages or invent qualifications.',
     schema: { type: 'OBJECT', properties: { recommendations: { type: 'ARRAY', items: {
       type: 'OBJECT', properties: {
         careerId: { type: 'STRING' }, title: { type: 'STRING' }, rationale: { type: 'STRING' },
@@ -144,7 +144,7 @@ const specs = {
     })
   },
   roadmap: {
-    instruction: 'Create achievable learning tasks from the provided skill gaps. Never claim the student has completed them.',
+    instruction: 'Create achievable learning tasks from the provided skill gaps, target career, studyHoursPerWeek, learningDurationWeeks and evidence-based skill levels. Keep each task duration within one week of study capacity. Tasks will be scheduled into weeks by the application. Never claim the student has completed them.',
     schema: { type: 'OBJECT', properties: {
       summary: { type: 'STRING' },
       tasks: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
@@ -163,16 +163,25 @@ const specs = {
         skill: text(item.skill, 100)
       }))
     }),
-    demo: context => ({
-      summary: `Suggested tasks based on saved role gaps for ${context.targetCareer || 'your selected learning goals'}.`,
-      tasks: (context.missingSkills || ['Career exploration']).slice(0, 5).map((skill, index) => ({
-        name: `Practice ${skill} with a small learning exercise`,
-        category: skill, priority: index < 3 ? 'high' : 'medium', duration: 45, skill
-      }))
-    })
+    demo: context => {
+      const { weeklyCapacity, durationWeeks, taskLimit } = roadmapConstraints(context)
+      const weeklyMinutes = Math.max(60, Math.min(4800, Number(context.profile?.studyHoursPerWeek || 5) * 60))
+      const taskDuration = Math.min(480, weeklyCapacity, Math.max(60, Math.round(weeklyMinutes / 4)))
+      const skills = (context.missingSkills || ['Career exploration']).slice(0, taskLimit)
+      return {
+        summary: `Suggested tasks for ${context.targetCareer || 'your selected learning goals'} across ${durationWeeks} week(s), using ${Number(context.profile?.studyHoursPerWeek || 5)} study hour(s) per week and ${context.overallSkillLevel || 'Beginner'} evidence level.`,
+        tasks: skills.map((skill, index) => ({
+          name: `Practice ${skill} with a small learning exercise`,
+          category: skill,
+          priority: index < 3 ? 'high' : 'medium',
+          duration: taskDuration,
+          skill
+        }))
+      }
+    }
   },
   projectRecommendations: {
-    instruction: 'Suggest project ideas that could build the listed skills. Do not assert that projects have been built or completed.',
+    instruction: 'Suggest practical project ideas that build the listed target-career skills. Use the supplied targetSkillLevels for the relevant skill and the target career to choose a realistic scope. Do not recommend Advanced work to a Beginner unless it is clearly scaffolded. Do not assert that projects have been built or completed.',
     schema: { type: 'OBJECT', properties: { recommendations: { type: 'ARRAY', items: {
       type: 'OBJECT', properties: {
         title: { type: 'STRING' }, description: { type: 'STRING' },
@@ -186,11 +195,16 @@ const specs = {
     })) }),
     demo: context => {
       const skills = (context.missingSkills || []).slice(0, 3)
-      return { recommendations: skills.length ? skills.map(skill => ({
-        title: `${skill} practice project`, description: `Build a small, scoped project to practice ${skill}.`,
-        skills: [skill], difficulty: 'Beginner to intermediate',
-        rationale: `This idea targets a listed gap for ${context.targetCareer || 'your current goal'}.`
-      })) : [{
+      const levels = new Map((context.targetSkillLevels || []).map(item => [item.skill.toLowerCase(), item.level]))
+      const fallbackLevel = context.overallSkillLevel || 'Beginner'
+      return { recommendations: skills.length ? skills.map(skill => {
+        const difficulty = levels.get(skill.toLowerCase()) || fallbackLevel
+        return {
+          title: `${skill} practice project`, description: `Build a small, scoped project to practice ${skill}.`,
+          skills: [skill], difficulty,
+          rationale: `This ${difficulty.toLowerCase()} idea targets a listed gap for ${context.targetCareer || 'your current goal'} based on your saved evidence.`
+        }
+      }) : [{
         title: 'Document a project you have actually completed',
         description: 'Choose a real project from your history and document its purpose, your contribution, and evidence.',
         skills: [], difficulty: 'Beginner', rationale: 'No target skill gaps were available to personalize project ideas.'
@@ -317,6 +331,24 @@ function invalidValue(field) {
   throw new Error(`Invalid AI response ${field}`)
 }
 
+function roadmapConstraints(context = {}) {
+  const weeklyHours = Math.max(1, Math.min(80, Number(context.profile?.studyHoursPerWeek) || 5))
+  const durationWeeks = Math.max(1, Math.min(520, Math.round(Number(context.profile?.learningDurationWeeks) || 12)))
+  const weeklyCapacity = weeklyHours * 60
+  const taskLimit = Math.min(8, durationWeeks, Math.max(1, Math.floor(weeklyCapacity * durationWeeks / 60)))
+  return { weeklyCapacity, durationWeeks, taskLimit }
+}
+
+function scheduleRoadmapTasks(tasks, context = {}) {
+  const { weeklyCapacity, durationWeeks, taskLimit } = roadmapConstraints(context)
+  const selected = tasks.slice(0, taskLimit)
+  return selected.map((task, index) => ({
+    ...task,
+    duration:Math.max(15, Math.min(480, weeklyCapacity, task.duration)),
+    week:Math.ceil((index + 1) * durationWeeks / selected.length)
+  }))
+}
+
 function strings(value, maxItems) {
   if (!Array.isArray(value) || value.length > maxItems) throw new Error('Invalid AI response list')
   return value.map(item => text(item, 400))
@@ -420,9 +452,18 @@ async function generate(task, context = {}) {
         data.tasks.some(item => !(context.missingSkills || []).some(skill => skill.toLowerCase() === item.skill.toLowerCase()))) {
         throw new Error('Gemini returned a task for an unobserved skill gap')
       }
+      if (task === 'roadmap') data.tasks = scheduleRoadmapTasks(data.tasks, context)
       if (task === 'projectRecommendations' && data.recommendations.some(item =>
         item.skills.some(skill => !(context.missingSkills || []).some(gap => gap.toLowerCase() === skill.toLowerCase())))) {
         throw new Error('Gemini returned a project skill outside the saved gap list')
+      }
+      if (task === 'projectRecommendations') {
+        const levels = new Map((context.targetSkillLevels || []).map(item => [item.skill.toLowerCase(), item.level]))
+        data.recommendations.forEach(item => {
+          item.difficulty = item.skills.length
+            ? levels.get(item.skills[0].toLowerCase()) || context.overallSkillLevel || 'Beginner'
+            : context.overallSkillLevel || 'Beginner'
+        })
       }
       if (['roadmap','projectRecommendations'].includes(task) &&
         !data[task === 'roadmap' ? 'tasks' : 'recommendations'].length) {
@@ -431,10 +472,14 @@ async function generate(task, context = {}) {
       if (task === 'resume' && !data.suggestions.length) throw new Error('Gemini returned no resume suggestions')
       return { mode: 'ai', model, data }
     } catch {
-      return { mode: 'demo-fallback', data: spec.demo(context) }
+      const data = spec.demo(context)
+      if (task === 'roadmap') data.tasks = scheduleRoadmapTasks(data.tasks, context)
+      return { mode: 'demo-fallback', data }
     }
   }
-  return { mode: 'demo', data: spec.demo(context) }
+  const data = spec.demo(context)
+  if (task === 'roadmap') data.tasks = scheduleRoadmapTasks(data.tasks, context)
+  return { mode: 'demo', data }
 }
 
 module.exports = { generate, configurationErrors, getConfiguration }
