@@ -1,6 +1,13 @@
 require('dotenv').config({ path: require('path').resolve(__dirname, '..', '.env') })
 const accountStore = require('../src/database')
-const result = accountStore.database.prepare('PRAGMA integrity_check').get()
-console.log(`Database migration complete: ${accountStore.databasePath}`)
-console.log(`Integrity check: ${result.integrity_check}`)
-accountStore.database.close()
+
+async function main() {
+  await accountStore.ready
+  await accountStore.database.prepare('SELECT 1').get()
+  console.log('PostgreSQL schema is ready.')
+}
+
+main().catch(error => {
+  console.error(`PostgreSQL migration failed: ${error.message}`)
+  process.exitCode = 1
+}).finally(() => accountStore.database.close())

@@ -7,21 +7,15 @@ services:
     buildCommand: npm ci
     startCommand: npm run db:migrate && npm start
     healthCheckPath: /api/health
-    disk:
-      name: nexora-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
       - key: JWT_SECRET
         generateValue: true
-      - key: ACCOUNTS_DB_PATH
-        value: /var/data/accounts.sqlite
+      - key: DATABASE_URL
+        sync: false
       - key: UPLOAD_TEMP_DIR
         value: /tmp/nexora-uploads
-      - key: BACKUP_DIR
-        value: /var/data/backups
       - key: RESET_DEMO_ENABLED
         value: "false"
       - key: AI_PROVIDER

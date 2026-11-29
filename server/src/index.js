@@ -33,8 +33,8 @@ if (isProduction) {
   })) {
     requiredEnvironmentErrors.push('Every production CLIENT_URL entry must be an HTTPS origin without a path')
   }
-  if (!process.env.ACCOUNTS_DB_PATH || !path.isAbsolute(process.env.ACCOUNTS_DB_PATH)) {
-    requiredEnvironmentErrors.push('ACCOUNTS_DB_PATH must be an absolute path on persistent storage in production')
+  if (!process.env.DATABASE_URL) {
+    requiredEnvironmentErrors.push('DATABASE_URL must be set to connect to PostgreSQL')
   }
   if (process.env.RESET_DEMO_ENABLED === 'true') {
     requiredEnvironmentErrors.push('RESET_DEMO_ENABLED cannot be true in production')
@@ -130,9 +130,18 @@ const careerCatalogue = [
     description: 'Connect customer needs, teams, and business outcomes.' }
 ]
 
-function getStudentContext(userId) {
-  const profile = repository.profile.get(userId) || {}
-  const evidence = repository.evidence.list(userId).slice(0,20).map(item => ({
+async function getStudentContext(userId) {
+  const [storedProfile,storedEvidence,careerDna,roadmap,projects,assessments,interviews] = await Promise.all([
+    repository.profile.get(userId),
+    repository.evidence.list(userId),
+    repository.careerDna.get(userId),
+    repository.roadmap.listTasks(userId),
+    repository.projects.list(userId),
+    repository.assessments.history(userId),
+    repository.interviews.list(userId)
+  ])
+  const profile = storedProfile || {}
+  const evidence = storedEvidence.slice(0,20).map(item => ({
     skill:item.skill, level:item.level, source:item.source, date:item.date
   }))
   const levelScores = { CLAIMED:25, SUPPORTED:60, VERIFIED:100 }
@@ -168,7 +177,6 @@ function getStudentContext(userId) {
     : roleEvidenceScore >= 40 ? 'Intermediate' : 'Beginner'
   const supported = new Set(evidence.filter(item => item.level !== 'CLAIMED').map(item => item.skill.toLowerCase()))
   const missingSkills = targetSkills.filter(skill => !supported.has(skill.toLowerCase()))
-  const careerDna = repository.careerDna.get(userId)
   return {
     profile:{
       targetCareer,
@@ -188,55 +196,65 @@ function getStudentContext(userId) {
     evidence,
     skillLevels,
     overallSkillLevel,
-    roadmap:repository.roadmap.listTasks(userId).slice(0,20),
-    projects:repository.projects.list(userId).slice(0,10).map(item => ({
+    roadmap:roadmap.slice(0,20),
+    projects:projects.slice(0,10).map(item => ({
       id:item.id,title:item.title,status:item.status,progress:item.progress
     })),
-    assessments:repository.assessments.history(userId).slice(0,10).map(item => ({
+    assessments:assessments.slice(0,10).map(item => ({
       skill:item.skill,score:item.score,submittedAt:item.submittedAt
     })),
-    interviews:repository.interviews.list(userId).slice(0,10).map(item => ({
+    interviews:interviews.slice(0,10).map(item => ({
       career:item.career,type:item.type,status:item.status,createdAt:item.createdAt
     }))
   }
 }
 
-function saveAiReport(userId, type, result) {
+async function saveAiReport(userId, type, result) {
   return repository.aiReports.save(userId,type,result.mode,result.model,result.data)
 }
 
-function readinessWithAi(userId) {
+async function readinessWithAi(userId) {
+  const [readiness,aiAnalysis,skillGapAnalysis] = await Promise.all([
+    repository.readiness.get(userId),
+    repository.aiReports.latest(userId,'hireReady'),
+    repository.aiReports.latest(userId,'skillGaps')
+  ])
   return {
-    ...repository.readiness.get(userId),
-    aiAnalysis:repository.aiReports.latest(userId,'hireReady'),
-    skillGapAnalysis:repository.aiReports.latest(userId,'skillGaps')
+    ...readiness,
+    aiAnalysis,
+    skillGapAnalysis
   }
 }
 
-function auth(req, res, next) {
+async function auth(req, res, next) {
   const [scheme, token] = (req.headers.authorization || '').trim().split(/\s+/)
   if (scheme !== 'Bearer' || !token) {
     return res.status(401).json({ error: 'Authentication required' })
   }
+  let payload
   try {
-    const payload = jwt.verify(token, jwtSecret, { algorithms:['HS256'], issuer:'nexora', audience:'nexora-api' })
-    if (!payload.jti || !repository.auth.sessionIsActive(payload.jti, payload.id)) {
+    payload = jwt.verify(token, jwtSecret, { algorithms:['HS256'], issuer:'nexora', audience:'nexora-api' })
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired session' })
+  }
+  try {
+    if (!payload.jti || !(await repository.auth.sessionIsActive(payload.jti, payload.id))) {
       return res.status(401).json({ error: 'Session is no longer active' })
     }
-    const storedUser = accountStore.findById(payload.id)
+    const storedUser = await accountStore.findById(payload.id)
     if (!storedUser) return res.status(401).json({ error: 'Account is unavailable' })
     req.user = { id:payload.id, email:storedUser.email, role:storedUser.role || 'student' }
     req.authPayload = payload
     next()
-  } catch {
-    res.status(401).json({ error: 'Invalid or expired session' })
+  } catch (error) {
+    next(error)
   }
 }
 
-function signAccessToken(user) {
+async function signAccessToken(user) {
   const jti = require('crypto').randomUUID()
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000)
-  repository.auth.createSession(user.id, jti, expiresAt.toISOString())
+  await repository.auth.createSession(user.id, jti, expiresAt.toISOString())
   return jwt.sign(
     { id:user.id, email:user.email, role:user.role || 'student', jti },
     jwtSecret,
@@ -274,9 +292,10 @@ function safeUploadFilename(file) {
   return `${stem || 'resume'}${extension}`
 }
 
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
   try {
-    repository.health.check()
+    await accountStore.ready
+    await repository.health.check()
     res.json({ ok:true, service:'Nexora API',
       aiMode:ai.getConfiguration().mode === 'gemini' ? 'configured' : 'demo' })
   } catch {
@@ -300,7 +319,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
   if (!/^[a-z0-9._-]{1,30}$/.test(normalizedUsername)) {
     return res.status(400).json({ error: 'Username may contain letters, numbers, dots, underscores or hyphens (1–30 characters)' })
   }
-  if (accountStore.findByEmailOrUsername(normalizedEmail) || accountStore.findByEmailOrUsername(normalizedUsername)) {
+  if (await accountStore.findByEmailOrUsername(normalizedEmail) ||
+    await accountStore.findByEmailOrUsername(normalizedUsername)) {
     return res.status(409).json({ error: 'Email or username already exists' })
   }
   const id = `user-${require('crypto').randomUUID()}`
@@ -310,14 +330,14 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     degree: String(degree || '').trim(), graduationYear: String(graduationYear || '').trim()
   }
   try {
-    accountStore.createUser(user)
+    await accountStore.createUser(user)
   } catch (error) {
-    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+    if (error.code === '23505') {
       return res.status(409).json({ error: 'Email or username already exists' })
     }
     throw error
   }
-  const token = signAccessToken({ id, email: normalizedEmail, role:'student' })
+  const token = await signAccessToken({ id, email: normalizedEmail, role:'student' })
   res.status(201).json({ token, user: { id, name: user.name, email: normalizedEmail } })
 })
 
@@ -328,9 +348,10 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   if (process.env.NODE_ENV === 'production' && normalizedEmail === 'demo@nexora.ai') {
     return res.status(401).json({ error: 'Invalid credentials' })
   }
-  if (process.env.NODE_ENV !== 'production' && normalizedEmail === 'demo@nexora.ai' && password === 'password123' && !accountStore.findByEmailOrUsername('demo@nexora.ai')) {
+  if (process.env.NODE_ENV !== 'production' && normalizedEmail === 'demo@nexora.ai' &&
+    password === 'password123' && !(await accountStore.findByEmailOrUsername('demo@nexora.ai'))) {
     const id = 'demo-user'
-    accountStore.createUser({
+    await accountStore.createUser({
       id,
       name: 'Arjun Sharma',
       email: 'demo@nexora.ai',
@@ -340,9 +361,9 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       degree: 'B.Tech',
       graduationYear: '2027'
     })
-    accountStore.initializeUser({ id, name:'Arjun Sharma', college:'Nexora University', degree:'B.Tech', graduationYear:'2027' }, { demo:true })
+    await accountStore.initializeUser({ id, name:'Arjun Sharma', college:'Nexora University', degree:'B.Tech', graduationYear:'2027' }, { demo:true })
   }
-  const storedUser = accountStore.findByEmailOrUsername(String(email).trim())
+  const storedUser = await accountStore.findByEmailOrUsername(String(email).trim())
   const user = storedUser && {
     id: storedUser.id,
     name: storedUser.name,
@@ -354,26 +375,26 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     graduationYear: storedUser.graduation_year
   }
   if (!user || !(await bcrypt.compare(password, user.password))) return res.status(401).json({ error: 'Invalid credentials' })
-  accountStore.initializeUser(user)
-  const token = signAccessToken({ id:user.id, email:user.email, role:storedUser?.role || 'student' })
+  await accountStore.initializeUser(user)
+  const token = await signAccessToken({ id:user.id, email:user.email, role:storedUser?.role || 'student' })
   res.json({ token, user: { id: user.id, name: user.name, email: user.email } })
 })
 
-app.post('/api/auth/logout', auth, (req, res) => {
-  repository.auth.revokeSession(req.authPayload.jti, req.user.id)
+app.post('/api/auth/logout', auth, async (req, res) => {
+  await repository.auth.revokeSession(req.authPayload.jti, req.user.id)
   res.json({ loggedOut:true })
 })
 
-app.post('/api/auth/logout-all', auth, (req, res) => {
-  repository.auth.revokeAllSessions(req.user.id)
+app.post('/api/auth/logout-all', auth, async (req, res) => {
+  await repository.auth.revokeAllSessions(req.user.id)
   res.json({ loggedOut:true, sessionsRevoked:'all' })
 })
 
 app.post('/api/auth/password-reset/request', authLimiter, async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase()
-  const user = accountStore.findByEmailOrUsername(email)
+  const user = await accountStore.findByEmailOrUsername(email)
   if (user) {
-    const reset = repository.auth.createResetToken(user.id)
+    const reset = await repository.auth.createResetToken(user.id)
     if (process.env.NODE_ENV !== 'production' && process.env.RESET_DEMO_ENABLED === 'true') {
       return res.json({
         message:'If the account exists, reset instructions have been initiated.',
@@ -392,13 +413,13 @@ app.post('/api/auth/password-reset/confirm', authLimiter, async (req, res) => {
     return res.status(400).json({ error:'A valid reset token and a password of at least 8 characters are required.' })
   }
   const passwordHash = await bcrypt.hash(password, 12)
-  const userId = repository.auth.resetPassword(token, passwordHash)
+  const userId = await repository.auth.resetPassword(token, passwordHash)
   if (!userId) return res.status(400).json({ error:'Reset token is invalid or expired.' })
   res.json({ reset:true })
 })
 
-app.get('/api/profile', auth, (req, res) => res.json(repository.profile.get(req.user.id) || {}))
-app.put('/api/profile', auth, (req, res) => {
+app.get('/api/profile', auth, async (req, res) => res.json((await repository.profile.get(req.user.id)) || {}))
+app.put('/api/profile', auth, async (req, res) => {
   try {
     const allowed = {}
     for (const key of ['name','college','degree','graduationYear','targetCareer','completion','studyHoursPerWeek','learningDurationWeeks']) {
@@ -416,23 +437,23 @@ app.put('/api/profile', auth, (req, res) => {
         }
       }
     }
-    res.json(repository.profile.update(req.user.id, allowed))
+    res.json(await repository.profile.update(req.user.id, allowed))
   } catch (error) {
     res.status(500).json({ error: 'The profile could not be saved.' })
   }
 })
 
 app.get('/api/careers', auth, (req, res) => res.json(careerCatalogue.map(career => ({ ...career, advisory: true }))))
-app.get('/api/careers/recommendations', auth, (req, res) => {
-  res.json(repository.aiReports.latest(req.user.id,'careerRecommendations'))
+app.get('/api/careers/recommendations', auth, async (req, res) => {
+  res.json(await repository.aiReports.latest(req.user.id,'careerRecommendations'))
 })
 app.post('/api/careers/recommendations', auth, aiLimiter, async (req, res) => {
-  const context = getStudentContext(req.user.id)
+  const context = await getStudentContext(req.user.id)
   const result = await ai.generate('careerRecommendations', {
     ...context,
     roles:careerCatalogue.map(({id,title,requiredSkills,description})=>({id,title,requiredSkills,description}))
   })
-  const report = saveAiReport(req.user.id,'careerRecommendations',result)
+  const report = await saveAiReport(req.user.id,'careerRecommendations',result)
   res.json({ ...report, ...result })
 })
 app.post('/api/careers/compare', auth, aiLimiter, async (req, res) => {
@@ -443,25 +464,25 @@ app.post('/api/careers/compare', auth, aiLimiter, async (req, res) => {
   const roles = careerCatalogue.filter(role => ids.includes(role.id))
   if (roles.length !== ids.length) return res.status(400).json({ error:'One or more selected careers are unavailable.' })
   const result = await ai.generate('careerComparison', {
-    ...getStudentContext(req.user.id),
+    ...await getStudentContext(req.user.id),
     roles:roles.map(({id,title,requiredSkills,description})=>({id,title,requiredSkills,description}))
   })
-  const report = saveAiReport(req.user.id,'careerComparison',result)
+  const report = await saveAiReport(req.user.id,'careerComparison',result)
   res.json({ ...report, ...result })
 })
-app.post('/api/careers/:id/target', auth, (req, res) => {
+app.post('/api/careers/:id/target', auth, async (req, res) => {
   const career = careerCatalogue.find(item => item.id === req.params.id)
   if (!career) return res.status(404).json({ error: 'Career not found' })
-  repository.profile.update(req.user.id, { targetCareer: career.title })
-  repository.careerRecommendations.saveSelection(req.user.id, career)
+  await repository.profile.update(req.user.id, { targetCareer: career.title })
+  await repository.careerRecommendations.saveSelection(req.user.id, career)
   res.json({ targetCareer: career.title, career })
 })
 
-app.get('/api/career-dna', auth, (req, res) => {
-  const result = repository.careerDna.get(req.user.id)
+app.get('/api/career-dna', auth, async (req, res) => {
+  const result = await repository.careerDna.get(req.user.id)
   res.json(result ? {
     ...result,
-    analysis:repository.aiReports.latest(req.user.id,'careerDna')
+    analysis:await repository.aiReports.latest(req.user.id,'careerDna')
   } : null)
 })
 app.post('/api/career-dna', auth, aiLimiter, async (req, res) => {
@@ -471,25 +492,25 @@ app.post('/api/career-dna', auth, aiLimiter, async (req, res) => {
     return res.status(400).json({ error:'Submit one valid response for each preference question.' })
   }
   const result = await ai.generate('careerDna', {
-    ...getStudentContext(req.user.id),
+    ...await getStudentContext(req.user.id),
     questions:careerPreferenceQuestions,
     answers
   })
-  repository.careerDna.save(req.user.id,answers,'Preference reflection',result.data.summary)
-  const report = saveAiReport(req.user.id,'careerDna',result)
+  await repository.careerDna.save(req.user.id,answers,'Preference reflection',result.data.summary)
+  const report = await saveAiReport(req.user.id,'careerDna',result)
   res.status(201).json({ answers, profileLabel:'Preference reflection',
     summary:result.data.summary, analysis:report, mode:result.mode, model:result.model })
 })
 
-app.get('/api/ai/reports/:type', auth, (req, res) => {
+app.get('/api/ai/reports/:type', auth, async (req, res) => {
   const allowed = ['careerDna','careerRecommendations','careerComparison','careerTwin','skillGaps',
     'roadmap','projectRecommendations','projectMentor','resume','interviewQuestion','interviewFeedback','hireReady','copilot']
   if (!allowed.includes(req.params.type)) return res.status(404).json({ error:'AI report not found.' })
-  res.json(repository.aiReports.latest(req.user.id,req.params.type))
+  res.json(await repository.aiReports.latest(req.user.id,req.params.type))
 })
 
-app.get('/api/roadmap', auth, (req, res) => res.json(repository.roadmap.listTasks(req.user.id)))
-app.put('/api/roadmap/:taskId', auth, (req, res) => {
+app.get('/api/roadmap', auth, async (req, res) => res.json(await repository.roadmap.listTasks(req.user.id)))
+app.put('/api/roadmap/:taskId', auth, async (req, res) => {
   const updates = {}
   if (req.body.status) {
     if (!['in_progress','completed','blocked','pending'].includes(req.body.status)) {
@@ -498,38 +519,38 @@ app.put('/api/roadmap/:taskId', auth, (req, res) => {
     updates.status = req.body.status
   }
   if (req.body.name) updates.name = cleanText(req.body.name, 200)
-  const task = repository.roadmap.updateTask(req.user.id, req.params.taskId, updates)
+  const task = await repository.roadmap.updateTask(req.user.id, req.params.taskId, updates)
   if (!task) return res.status(404).json({ error: 'Roadmap task not found' })
   res.json(task)
 })
-app.post('/api/roadmap/tasks', auth, (req, res) => {
+app.post('/api/roadmap/tasks', auth, async (req, res) => {
   if (!req.body.name) return res.status(400).json({ error: 'Task name is required' })
-  const task = repository.roadmap.addTask(req.user.id, {
+  const task = await repository.roadmap.addTask(req.user.id, {
     name: cleanText(req.body.name, 200),
     category: cleanText(req.body.category, 100)
   })
   res.status(201).json(task)
 })
 app.post('/api/roadmap/generate', auth, aiLimiter, async (req, res) => {
-  const context = getStudentContext(req.user.id)
+  const context = await getStudentContext(req.user.id)
   const result = await ai.generate('roadmap',context)
   if (!result.data.tasks.length) return res.status(502).json({ error:'No usable learning tasks could be generated.' })
-  const tasks = repository.roadmap.addGeneratedTasks(req.user.id,result.data.tasks)
-  const report = saveAiReport(req.user.id,'roadmap',result)
+  const tasks = await repository.roadmap.addGeneratedTasks(req.user.id,result.data.tasks)
+  const report = await saveAiReport(req.user.id,'roadmap',result)
   res.json({ ...report, ...result, tasks })
 })
 
-app.get('/api/projects', auth, (req, res) => res.json(repository.projects.list(req.user.id)))
+app.get('/api/projects', auth, async (req, res) => res.json(await repository.projects.list(req.user.id)))
 app.post('/api/projects/recommendations', auth, aiLimiter, async (req, res) => {
-  const context = getStudentContext(req.user.id)
+  const context = await getStudentContext(req.user.id)
   const result = await ai.generate('projectRecommendations',context)
-  const report = saveAiReport(req.user.id,'projectRecommendations',result)
+  const report = await saveAiReport(req.user.id,'projectRecommendations',result)
   res.json({ ...report, ...result })
 })
 app.post('/api/projects/mentor', auth, aiLimiter, async (req, res) => {
   const question = cleanText(req.body.question,2000)
   if (!question) return res.status(400).json({ error:'Ask a project question first.' })
-  const context = getStudentContext(req.user.id)
+  const context = await getStudentContext(req.user.id)
   const projectKey = typeof req.body.projectKey === 'string' ? req.body.projectKey : ''
   const project = projectKey ? context.projects.find(item => item.id === projectKey) : context.projects[0]
   if (projectKey && !project) return res.status(404).json({ error:'Project not found for this account.' })
@@ -538,17 +559,17 @@ app.post('/api/projects/mentor', auth, aiLimiter, async (req, res) => {
     status:'planning'
   }
   const result = await ai.generate('projectMentor',{ ...context, project:projectContext, question })
-  const report = saveAiReport(req.user.id,'projectMentor',result)
+  const report = await saveAiReport(req.user.id,'projectMentor',result)
   res.json({ ...report, ...result })
 })
-app.post('/api/projects/:id/start', auth, (req, res) => {
+app.post('/api/projects/:id/start', auth, async (req, res) => {
   try {
-    res.json(repository.projects.start(req.user.id, req.params.id, req.body.title))
+    res.json(await repository.projects.start(req.user.id, req.params.id, req.body.title))
   } catch (error) {
     res.status(500).json({ error: 'The project could not be started.' })
   }
 })
-app.post('/api/projects/:id/evidence', auth, (req, res) => {
+app.post('/api/projects/:id/evidence', auth, async (req, res) => {
   const evidence = { url: cleanText(req.body.url, 500), screenshot: cleanText(req.body.screenshot, 500),
     github: cleanText(req.body.github, 500), documentation: cleanText(req.body.documentation, 500),
     submittedAt: new Date().toISOString() }
@@ -556,8 +577,8 @@ app.post('/api/projects/:id/evidence', auth, (req, res) => {
     return res.status(400).json({ error:'Provide a project URL, screenshot reference, repository, or documentation as evidence.' })
   }
   try {
-    repository.projects.submitEvidence(req.user.id, req.params.id, evidence)
-    repository.evidence.add(req.user.id, { skill:'React', level:'SUPPORTED',
+    await repository.projects.submitEvidence(req.user.id, req.params.id, evidence)
+    await repository.evidence.add(req.user.id, { skill:'React', level:'SUPPORTED',
       source:'Project evidence', date:evidence.submittedAt })
     res.status(201).json({ status: 'submitted', evidence })
   } catch (error) {
@@ -565,35 +586,35 @@ app.post('/api/projects/:id/evidence', auth, (req, res) => {
   }
 })
 
-app.post('/api/assessments/:skill/start', auth, (req, res) => {
-  const assessment = repository.assessments.start(req.params.skill)
+app.post('/api/assessments/:skill/start', auth, async (req, res) => {
+  const assessment = await repository.assessments.start(req.params.skill)
   if (!assessment) return res.status(404).json({ error: 'Assessment not found' })
   res.json({ skill: assessment.skill, questions: assessment.questions })
 })
-app.post('/api/assessments/:skill/submit', auth, (req, res) => {
+app.post('/api/assessments/:skill/submit', auth, async (req, res) => {
   const answers = Array.isArray(req.body.answers) ? req.body.answers : []
   try {
-    res.json(repository.assessments.submit(req.user.id, req.params.skill, answers))
+    res.json(await repository.assessments.submit(req.user.id, req.params.skill, answers))
   } catch (error) {
     res.status(error.message.includes('not found') ? 404 : 400).json({ error: error.message })
   }
 })
-app.get('/api/assessments/history', auth, (req, res) =>
-  res.json(repository.assessments.history(req.user.id)))
+app.get('/api/assessments/history', auth, async (req, res) =>
+  res.json(await repository.assessments.history(req.user.id)))
 
 app.post('/api/interviews', auth, aiLimiter, async (req, res) => {
   const values = {
-    career:cleanText(req.body.career,100) || getStudentContext(req.user.id).targetCareer || 'Software Developer',
+    career:cleanText(req.body.career,100) || (await getStudentContext(req.user.id)).targetCareer || 'Software Developer',
     type:cleanText(req.body.type,100) || 'Technical interview',
     difficulty:cleanText(req.body.difficulty,50) || 'Intermediate'
   }
   const result = await ai.generate('interviewQuestion',{
-    ...getStudentContext(req.user.id), ...values
+    ...await getStudentContext(req.user.id), ...values
   })
-  const session = repository.interviews.create(req.user.id, {
+  const session = await repository.interviews.create(req.user.id, {
     ...values, question:result.data.question, aiMode:result.mode
   })
-  repository.aiReports.save(req.user.id,'interviewQuestion',result.mode,result.model,{
+  await repository.aiReports.save(req.user.id,'interviewQuestion',result.mode,result.model,{
     question:result.data.question,focus:result.data.focus,sessionId:session.id
   })
   res.status(201).json({ ...session, mode:result.mode, model:result.model, focus:result.data.focus })
@@ -601,21 +622,21 @@ app.post('/api/interviews', auth, aiLimiter, async (req, res) => {
 app.post('/api/interviews/:id/submit', auth, aiLimiter, async (req, res) => {
   const answer = String(req.body.answer || '').slice(0, 5000)
   if (!answer) return res.status(400).json({ error: 'Answer is required' })
-  const session = repository.interviews.get(req.user.id,req.params.id)
+  const session = await repository.interviews.get(req.user.id,req.params.id)
   if (!session) return res.status(404).json({ error:'Interview session not found' })
   if (session.status === 'completed') return res.status(409).json({ error:'Interview feedback has already been saved.' })
   const result = await ai.generate('interviewFeedback',{
-    ...getStudentContext(req.user.id), question:session.question, answer,
+    ...await getStudentContext(req.user.id), question:session.question, answer,
     interview:{career:session.career,type:session.type,difficulty:session.difficulty}
   })
-  const feedback = repository.interviews.submit(req.user.id,req.params.id,answer,{
+  const feedback = await repository.interviews.submit(req.user.id,req.params.id,answer,{
     ...result.data, mode:result.mode, model:result.model
   })
   if (!feedback) return res.status(404).json({ error: 'Interview session not found' })
-  saveAiReport(req.user.id,'interviewFeedback',result)
+  await saveAiReport(req.user.id,'interviewFeedback',result)
   res.json({ ...feedback, mode:result.mode, model:result.model })
 })
-app.get('/api/interviews', auth, (req, res) => res.json(repository.interviews.list(req.user.id)))
+app.get('/api/interviews', auth, async (req, res) => res.json(await repository.interviews.list(req.user.id)))
 
 app.post('/api/resume/analyse', auth, uploadLimiter, aiLimiter, upload.single('resume'), async (req, res) => {
   try {
@@ -642,7 +663,7 @@ app.post('/api/resume/analyse', auth, uploadLimiter, aiLimiter, upload.single('r
       }
     }
     if (!text.trim()) return res.status(400).json({ error: 'Provide resume text or a valid PDF/DOCX file.' })
-    const context = getStudentContext(req.user.id)
+    const context = await getStudentContext(req.user.id)
     const targetSkills = context.targetSkills
     const normalizedText = text.toLowerCase()
     const matched = targetSkills.filter(skill => {
@@ -667,14 +688,14 @@ app.post('/api/resume/analyse', auth, uploadLimiter, aiLimiter, upload.single('r
       advisory:'Suggestions must be checked against your actual experience; never add unsupported claims.'
     }
     const savedUpload = req.file
-      ? repository.resumeUploads.save(req.user.id, {
+      ? await repository.resumeUploads.save(req.user.id, {
         filename:safeUploadFilename(req.file),
         mimeType:req.file.mimetype,
         content:fs.readFileSync(req.file.path)
       })
       : null
-    saveAiReport(req.user.id,'resume',{ ...result, data:analysis })
-    repository.resumes.save(req.user.id, text, analysis)
+    await saveAiReport(req.user.id,'resume',{ ...result, data:analysis })
+    await repository.resumes.save(req.user.id, text, analysis)
     res.json({ ...analysis, savedUpload })
   } finally {
     if (req.file) {
@@ -688,25 +709,30 @@ app.post('/api/resume/analyse', auth, uploadLimiter, aiLimiter, upload.single('r
     }
   }
 })
-app.get('/api/resume', auth, (req, res) => res.json(repository.resumes.get(req.user.id)))
-app.get('/api/resume/uploads', auth, (req, res) => res.json(repository.resumeUploads.list(req.user.id)))
-app.get('/api/resume/uploads/:id/download', auth, (req, res) => {
-  const file = repository.resumeUploads.get(req.user.id, req.params.id)
+app.get('/api/resume', auth, async (req, res) => res.json(await repository.resumes.get(req.user.id)))
+app.get('/api/resume/uploads', auth, async (req, res) => res.json(await repository.resumeUploads.list(req.user.id)))
+app.get('/api/resume/uploads/:id/download', auth, async (req, res) => {
+  const file = await repository.resumeUploads.get(req.user.id, req.params.id)
   if (!file) return res.status(404).json({ error:'Resume file not found.' })
   res.set('Cache-Control', 'private, no-store')
   res.attachment(file.filename)
   res.type(file.contentType)
   res.send(file.content)
 })
-app.delete('/api/resume/uploads/:id', auth, (req, res) => {
-  const deleted = repository.resumeUploads.remove(req.user.id, req.params.id)
+app.delete('/api/resume/uploads/:id', auth, async (req, res) => {
+  const deleted = await repository.resumeUploads.remove(req.user.id, req.params.id)
   if (!deleted) return res.status(404).json({ error:'Resume file not found.' })
   res.json({ deleted:true })
 })
 
-app.get('/api/twin', auth, (req, res) => {
-  const evidence = repository.evidence.list(req.user.id)
-  const profile = repository.profile.get(req.user.id) || {}
+app.get('/api/twin', auth, async (req, res) => {
+  const [evidenceList,storedProfile,analysis] = await Promise.all([
+    repository.evidence.list(req.user.id),
+    repository.profile.get(req.user.id),
+    repository.aiReports.latest(req.user.id,'careerTwin')
+  ])
+  const evidence = evidenceList
+  const profile = storedProfile || {}
   const targetCareer = careerCatalogue.find(career => career.title === profile.targetCareer)
   const targetSkills = targetCareer?.requiredSkills || []
   const levelScores = { CLAIMED:25, SUPPORTED:60, VERIFIED:100 }
@@ -735,23 +761,23 @@ app.get('/api/twin', auth, (req, res) => {
     counts:{claimed,supported,verified,total:evidence.length},
     needsRefresh:false,
     explanation:'Skill scores are evidence levels (Claimed 25, Supported 60, Verified 100); role targets are 100 for required skills. Alignment is the share of required skills backed by supported or verified evidence.',
-    analysis:repository.aiReports.latest(req.user.id,'careerTwin')
+    analysis
   })
 })
 app.post('/api/twin/refresh', auth, aiLimiter, async (req, res) => {
-  const context = getStudentContext(req.user.id)
+  const context = await getStudentContext(req.user.id)
   const result = await ai.generate('careerTwin',context)
-  const report = saveAiReport(req.user.id,'careerTwin',result)
+  const report = await saveAiReport(req.user.id,'careerTwin',result)
   res.json({ refreshedAt:new Date().toISOString(), evidence:context.evidence,
     needsRefresh:false, ...report, ...result })
 })
 
-app.get('/api/readiness', auth, (req, res) => {
-  return res.json(readinessWithAi(req.user.id))
+app.get('/api/readiness', auth, async (req, res) => {
+  return res.json(await readinessWithAi(req.user.id))
 })
 app.post('/api/readiness/analyse', auth, aiLimiter, async (req, res) => {
-  const context = getStudentContext(req.user.id)
-  context.readiness = repository.readiness.get(req.user.id)
+  const context = await getStudentContext(req.user.id)
+  context.readiness = await repository.readiness.get(req.user.id)
   const result = await ai.generate('hireReady',context)
   const measured = Object.entries(context.readiness.categories).filter(([,value])=>Number.isFinite(value))
   result.data.summary = context.readiness.score.value === null
@@ -761,20 +787,20 @@ app.post('/api/readiness/analyse', auth, aiLimiter, async (req, res) => {
   result.data.gaps = measured.filter(([,value])=>value<70).map(([name,value])=>`${name} is measured at ${value}%.`)
   result.data.gaps.push(...Object.entries(context.readiness.categories)
     .filter(([,value])=>value===null).map(([name])=>`${name} has no measured data yet.`))
-  const report = saveAiReport(req.user.id,'hireReady',result)
+  const report = await saveAiReport(req.user.id,'hireReady',result)
   res.json({ ...report, ...result })
 })
 app.post('/api/skill-gaps/analyse', auth, aiLimiter, async (req, res) => {
-  const context = getStudentContext(req.user.id)
-  context.readiness = repository.readiness.get(req.user.id)
+  const context = await getStudentContext(req.user.id)
+  context.readiness = await repository.readiness.get(req.user.id)
   const result = await ai.generate('skillGaps',context)
-  const report = saveAiReport(req.user.id,'skillGaps',result)
-  repository.skillGapReports.save(req.user.id,result.data)
+  const report = await saveAiReport(req.user.id,'skillGaps',result)
+  await repository.skillGapReports.save(req.user.id,result.data)
   res.json({ ...report, ...result })
 })
 
-app.get('/api/portfolio', auth, (req, res) => res.json(repository.portfolio.get(req.user.id)))
-app.put('/api/portfolio', auth, (req, res) => {
+app.get('/api/portfolio', auth, async (req, res) => res.json(await repository.portfolio.get(req.user.id)))
+app.put('/api/portfolio', auth, async (req, res) => {
   const updates = {}
   if (Object.prototype.hasOwnProperty.call(req.body,'public')) updates.public = req.body.public === true
   if (Object.prototype.hasOwnProperty.call(req.body,'introduction')) updates.introduction = cleanText(req.body.introduction, 2000)
@@ -793,17 +819,17 @@ app.put('/api/portfolio', auth, (req, res) => {
     }
     updates.projects = projects
   }
-  res.json(repository.portfolio.update(req.user.id, updates))
+  res.json(await repository.portfolio.update(req.user.id, updates))
 })
-app.get('/api/portfolio/public/:userId', (req, res) => {
-  const portfolio = repository.portfolio.get(req.params.userId)
+app.get('/api/portfolio/public/:userId', async (req, res) => {
+  const portfolio = await repository.portfolio.get(req.params.userId)
   if (!portfolio.public) return res.status(404).json({ error: 'Public portfolio not found or private' })
   res.json(portfolio)
 })
 
-app.get('/api/notifications', auth, (req, res) => res.json(repository.notifications.list(req.user.id)))
-app.put('/api/notifications/:id/read', auth, (req, res) => {
-  const item = repository.notifications.markRead(req.user.id, req.params.id)
+app.get('/api/notifications', auth, async (req, res) => res.json(await repository.notifications.list(req.user.id)))
+app.put('/api/notifications/:id/read', auth, async (req, res) => {
+  const item = await repository.notifications.markRead(req.user.id, req.params.id)
   res.json(item || null)
 })
 
@@ -822,7 +848,7 @@ app.post('/api/evidence/github', auth, async (req, res) => {
     const evidence = { platform: 'GitHub', repository: repo.full_name, stars: repo.stargazers_count,
       language: repo.language, updatedAt: repo.updated_at, level: 'SUPPORTED',
       note: 'Repository metadata supports, but does not verify, the listed language skill.' }
-    repository.evidence.add(req.user.id,
+    await repository.evidence.add(req.user.id,
       { skill: repo.language || 'Software Development', level:'SUPPORTED',
         source:'GitHub repository', date:new Date().toISOString(),
         metadata:{ repository:repo.full_name,stars:repo.stargazers_count } })
@@ -836,21 +862,21 @@ function adminAuth(req, res, next) {
   return requireRole('admin')(req, res, next)
 }
 
-app.get('/api/admin/dashboard', auth, adminAuth, (req, res) => {
-  const dashboard = repository.admin.dashboard()
-  repository.admin.audit(req.user.id,'admin.dashboard.view',{ route:'/api/admin/dashboard' })
+app.get('/api/admin/dashboard', auth, adminAuth, async (req, res) => {
+  const dashboard = await repository.admin.dashboard()
+  await repository.admin.audit(req.user.id,'admin.dashboard.view',{ route:'/api/admin/dashboard' })
   res.json({ ...dashboard, aiMode:ai.getConfiguration().mode === 'gemini' ? 'configured' : 'demo' })
 })
-app.get('/api/admin/users', auth, adminAuth, (req, res) => {
-  repository.admin.audit(req.user.id,'admin.users.list',{ route:'/api/admin/users' })
-  res.json(repository.admin.users())
+app.get('/api/admin/users', auth, adminAuth, async (req, res) => {
+  await repository.admin.audit(req.user.id,'admin.users.list',{ route:'/api/admin/users' })
+  res.json(await repository.admin.users())
 })
 
 app.post('/api/copilot', auth, aiLimiter, async (req, res) => {
   const message = cleanText(req.body.message, 2000)
   if (!message) return res.status(400).json({ error: 'Message is required' })
-  const result = await ai.generate('copilot',{ ...getStudentContext(req.user.id), message })
-  saveAiReport(req.user.id,'copilot',result)
+  const result = await ai.generate('copilot',{ ...(await getStudentContext(req.user.id)), message })
+  await saveAiReport(req.user.id,'copilot',result)
   res.json({ mode:result.mode, model:result.model, reply:result.data.reply })
 })
 
@@ -868,7 +894,12 @@ app.use((error, req, res, next) => {
 app.use((req, res) => res.status(404).json({ error: 'API route not found' }))
 
 if (require.main === module) {
-  app.listen(port, '0.0.0.0', () => console.log(`Nexora API listening on port ${port}`))
+  accountStore.ready.then(() => {
+    app.listen(port, '0.0.0.0', () => console.log(`Nexora API listening on port ${port}`))
+  }).catch(error => {
+    console.error(`Nexora database initialization failed: ${error.message}`)
+    process.exitCode = 1
+  })
 }
 
 module.exports = app

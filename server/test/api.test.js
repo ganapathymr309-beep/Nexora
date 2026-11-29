@@ -1,7 +1,4 @@
 const request = require('supertest')
-const fs = require('fs')
-const path = require('path')
-const Database = require('better-sqlite3')
 const bcrypt = require('bcryptjs')
 
 process.env.JWT_SECRET = 'vitest-secret-that-is-at-least-32-characters'
@@ -69,16 +66,9 @@ function parseBinary(response, callback) {
 }
 
 describe('Nexora API automated tests', () => {
-  beforeAll(() => {
-    store.database.exec('PRAGMA foreign_keys=ON')
-  })
+  beforeAll(async () => store.ready)
 
-  afterAll(() => {
-    try { store.database.close() } catch {}
-    for (const suffix of ['', '-wal', '-shm']) {
-      fs.rmSync(store.databasePath + suffix, { force: true })
-    }
-  })
+  afterAll(async () => store.database.close())
 
   it('returns backend health', async () => {
     const response = await request(app).get('/api/health')
@@ -129,9 +119,9 @@ describe('Nexora API automated tests', () => {
           password:'password123'
         })
       expect(response.status).toBe(401)
-      expect(store.findByEmailOrUsername('demo@nexora.ai')).toBeUndefined()
+      expect(await store.findByEmailOrUsername('demo@nexora.ai')).toBeUndefined()
 
-      store.createUser({
+      await store.createUser({
         id:'production-demo-account',
         name:'Development Demo',
         email:'demo@nexora.ai',
@@ -306,13 +296,13 @@ describe('Nexora API automated tests', () => {
         {questionId:'s5',answerIndex:1}
       ]
     })
-    const reportCount = () => store.database.prepare(
+    const reportCount = async () => Number((await store.database.prepare(
       'SELECT COUNT(*) AS count FROM skill_gap_reports WHERE user_id=?'
-    ).get(response.body.user.id).count
+    ).get(response.body.user.id)).count)
     await request(app).get('/api/readiness').set(headers)
-    expect(reportCount()).toBe(0)
+    expect(await reportCount()).toBe(0)
     const gaps = await request(app).post('/api/skill-gaps/analyse').set(headers)
-    expect(reportCount()).toBe(1)
+    expect(await reportCount()).toBe(1)
     const readiness = await request(app).post('/api/readiness/analyse').set(headers)
     expect(gaps.status).toBe(200)
     expect(gaps.body.mode).toBe('demo')
@@ -321,7 +311,7 @@ describe('Nexora API automated tests', () => {
     expect(readiness.status).toBe(200)
     expect(readiness.body.data.summary).toContain('not enough saved evidence')
     expect((await request(app).get('/api/readiness').set(headers)).body.score.value).toBeNull()
-    expect(reportCount()).toBe(1)
+    expect(await reportCount()).toBe(1)
   })
 
   it('measures career-preparation progress from saved resume and portfolio milestones', async () => {
@@ -457,7 +447,7 @@ describe('Nexora API automated tests', () => {
 
   it('allows a stored admin role to access admin routes', async () => {
     const { user, response } = await register({ label: 'admin' })
-    store.database.prepare('UPDATE users SET role=? WHERE email=? COLLATE NOCASE')
+    await store.database.prepare('UPDATE users SET role=? WHERE LOWER(email)=LOWER(?)')
       .run('admin', user.email)
     const login = await request(app).post('/api/auth/login')
       .set('x-test-disable-rate-limit','true').send({
@@ -528,13 +518,13 @@ describe('Nexora API automated tests', () => {
       {id:'q1',prompt:'Old question one?',options:['A','B','C','D'],answer:0,explanation:'Old explanation.'},
       {id:'q2',prompt:'Old question two?',options:['A','B','C','D'],answer:1,explanation:'Old explanation.'}
     ]
-    store.database.prepare('UPDATE assessments SET questions_json=? WHERE skill=?')
+    await store.database.prepare('UPDATE assessments SET questions_json=? WHERE skill=?')
       .run(JSON.stringify(oldQuestionSet),'JavaScript')
-    store.database.prepare(`
+    await store.database.prepare(`
       INSERT INTO assessment_attempts
       (id,user_id,assessment_id,skill,score,answers_json,explanations_json,correct_count,total_count,passed,submitted_at)
-      VALUES ('preserved-attempt',?,?,?,100,'[]','[]',2,2,1,CURRENT_TIMESTAMP)
-    `).run(response.body.user.id,'assessment-javascript','JavaScript')
+      VALUES ('preserved-attempt',?,?,?,100,'[]','[]',2,2,1,?)
+    `).run(response.body.user.id,'assessment-javascript','JavaScript',new Date().toISOString())
 
     const start=await request(app).post('/api/assessments/JavaScript/start').set(headers)
     expect(start.status).toBe(200)
@@ -792,24 +782,24 @@ describe('Nexora API automated tests', () => {
     expect(results.some(result => result.status === 429)).toBe(true)
   })
 
-  it('validates database migrations and required tables', () => {
-    const integrity = store.database.prepare('PRAGMA integrity_check').get()
-    expect(integrity.integrity_check).toBe('ok')
-    const tables = store.database.prepare(
-      "SELECT name FROM sqlite_master WHERE type='table'"
-    ).all().map(row => row.name)
+  it('validates PostgreSQL migrations, required tables and roadmap scheduling schema', async () => {
+    const integrity = await store.database.prepare('SELECT 1 AS ok').get()
+    expect(integrity.ok).toBe(1)
+    const tables = (await store.database.prepare(
+      'SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema()'
+    ).all()).map(row => row.name)
     for (const name of ['users','student_profiles','roadmaps','roadmap_tasks','assessment_attempts','interview_sessions','portfolios','notifications','auth_sessions','password_reset_tokens','ai_reports']) {
       expect(tables).toContain(name)
     }
-    expect(store.database.prepare('PRAGMA table_info(roadmap_tasks)').all().some(column=>column.name==='week_number')).toBe(true)
-    expect(store.database.prepare('SELECT name FROM migrations WHERE name=?').get('004_roadmap_week_schedule')).toBeTruthy()
-    expect(store.database.prepare('SELECT name FROM migrations WHERE name=?').get('005_remove_synthetic_project_progress')).toBeTruthy()
+    await store.database.prepare('SELECT week_number FROM roadmap_tasks LIMIT 0').all()
+    expect(await store.database.prepare('SELECT name FROM migrations WHERE name=?').get('004_roadmap_week_schedule')).toBeTruthy()
+    expect(await store.database.prepare('SELECT name FROM migrations WHERE name=?').get('005_remove_synthetic_project_progress')).toBeTruthy()
   })
 
-  it('preserves roadmap data after a SQLite database reopening', () => {
+  it('preserves roadmap data across repository instances', async () => {
     const user = fixture('reopen')
     user.passwordHash = 'test'
-    store.createUser({
+    await store.createUser({
       id: `reopen-${Date.now()}`,
       name: user.name,
       email: user.email,
@@ -819,14 +809,14 @@ describe('Nexora API automated tests', () => {
       degree: user.degree,
       graduationYear: user.graduationYear
     })
-    const id = store.findByEmailOrUsername(user.email).id
-    store.repository.roadmap.addTask(id, { name: 'Survives reopening', category: 'Test' })
-
-    store.database.close()
-    const reopened = new Database(store.databasePath)
-    const row = reopened.prepare('SELECT name FROM roadmap_tasks WHERE user_id=? AND name=?')
+    const id = (await store.findByEmailOrUsername(user.email)).id
+    await store.repository.roadmap.addTask(id, { name: 'Survives reopening', category: 'Test' })
+    const reopenedRepository = require('../src/repository')(store.database,store.parseJson)
+    const row = await store.database.prepare('SELECT name FROM roadmap_tasks WHERE user_id=? AND name=?')
       .get(id, 'Survives reopening')
-    reopened.close()
+    expect(await reopenedRepository.roadmap.listTasks(id)).toContainEqual(
+      expect.objectContaining({ name: 'Survives reopening' })
+    )
     expect(row.name).toBe('Survives reopening')
   })
 })

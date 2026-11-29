@@ -12,18 +12,19 @@ async function main() {
   if (password.length < 12) {
     throw new Error('ADMIN_PASSWORD must be at least 12 characters')
   }
-  const existing = store.findByEmailOrUsername(email)
+  await store.ready
+  const existing = await store.findByEmailOrUsername(email)
   if (existing) {
     if (existing.role !== 'admin') {
-      store.database.prepare('UPDATE users SET role=?,updated_at=? WHERE id=?')
+      await store.database.prepare('UPDATE users SET role=?,updated_at=? WHERE id=?')
         .run('admin', new Date().toISOString(), existing.id)
     }
-    store.database.prepare('UPDATE users SET password_hash=?,updated_at=? WHERE id=?')
+    await store.database.prepare('UPDATE users SET password_hash=?,updated_at=? WHERE id=?')
       .run(await bcrypt.hash(password, 12), new Date().toISOString(), existing.id)
     console.log(`Admin account updated: ${email}`)
   } else {
     const id = `user-${crypto.randomUUID()}`
-    store.createUser({
+    await store.createUser({
       id,
       name:'Nexora Administrator',
       email,
@@ -33,15 +34,14 @@ async function main() {
       degree:'',
       graduationYear:''
     })
-    store.database.prepare('UPDATE users SET role=?,updated_at=? WHERE id=?')
+    await store.database.prepare('UPDATE users SET role=?,updated_at=? WHERE id=?')
       .run('admin',new Date().toISOString(),id)
     console.log(`Admin account created: ${email}`)
   }
-  store.repository.admin.audit(existing?.id || null,'admin.bootstrap',{ email })
-  store.database.close()
+  await store.repository.admin.audit(existing?.id || null,'admin.bootstrap',{ email })
 }
 
 main().catch(error=>{
   console.error(error.message)
   process.exit(1)
-})
+}).finally(() => store.database.close())

@@ -5,15 +5,15 @@ const now = () => new Date().toISOString()
 
 module.exports = (database, parseJson) => {
   const health = {
-    check() {
-      database.prepare('SELECT 1').get()
+    async check() {
+      await database.prepare('SELECT 1').get()
       return true
     }
   }
 
   const profile = {
-    get(userId) {
-      const row = database.prepare('SELECT * FROM student_profiles WHERE user_id = ?').get(userId)
+    async get(userId) {
+      const row = await database.prepare('SELECT * FROM student_profiles WHERE user_id = ?').get(userId)
       if (!row) return null
       return {
         ...parseJson(row.profile_json, {}),
@@ -25,10 +25,10 @@ module.exports = (database, parseJson) => {
         completion: row.completion
       }
     },
-    update(userId, updates) {
-      const current = this.get(userId) || {}
+    async update(userId, updates) {
+      const current = await this.get(userId) || {}
       const merged = { ...current, ...updates }
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO student_profiles (user_id,name,college,degree,graduation_year,target_career,completion,profile_json,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?)
         ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,college=excluded.college,degree=excluded.degree,
@@ -42,24 +42,24 @@ module.exports = (database, parseJson) => {
   }
 
   const roadmap = {
-    ensureRoadmap(userId) {
+    async ensureRoadmap(userId) {
       const roadmapId = `roadmap-${userId}`
-      database.prepare(`INSERT OR IGNORE INTO roadmaps (id,user_id,title,status,updated_at)
+      await database.prepare(`INSERT OR IGNORE INTO roadmaps (id,user_id,title,status,updated_at)
         VALUES (?,?,?,?,?)`).run(roadmapId, userId, 'Personal Career Roadmap', 'active', now())
       return roadmapId
     },
-    listTasks(userId) {
+    async listTasks(userId) {
       return database.prepare(`
         SELECT id,name,category,status,priority,duration_minutes AS duration,week_number AS week
         FROM roadmap_tasks WHERE user_id=? ORDER BY COALESCE(week_number, 521),created_at
       `).all(userId)
     },
-    updateTask(userId, taskId, updates) {
-      const task = database.prepare('SELECT * FROM roadmap_tasks WHERE id=? AND user_id=?').get(taskId, userId)
+    async updateTask(userId, taskId, updates) {
+      const task = await database.prepare('SELECT * FROM roadmap_tasks WHERE id=? AND user_id=?').get(taskId, userId)
       if (!task) return null
       const status = updates.status || task.status
       const name = updates.name || task.name
-      database.prepare(`
+      await database.prepare(`
         UPDATE roadmap_tasks SET name=?,status=?,completed_at=?,updated_at=? WHERE id=? AND user_id=?
       `).run(name, status, status === 'completed' ? now() : null, now(), taskId, userId)
       return database.prepare(`
@@ -67,8 +67,8 @@ module.exports = (database, parseJson) => {
         FROM roadmap_tasks WHERE id=? AND user_id=?
       `).get(taskId, userId)
     },
-    addTask(userId, values) {
-      const roadmapId = this.ensureRoadmap(userId)
+    async addTask(userId, values) {
+      const roadmapId = await this.ensureRoadmap(userId)
       const task = {
         id: `task-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
         roadmap_id: roadmapId,
@@ -82,72 +82,76 @@ module.exports = (database, parseJson) => {
         completed_at: null,
         updated_at: now()
       }
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO roadmap_tasks
         (id,roadmap_id,user_id,name,category,status,priority,duration_minutes,prerequisites_json,completed_at,updated_at)
         VALUES (@id,@roadmap_id,@user_id,@name,@category,@status,@priority,@duration_minutes,@prerequisites_json,@completed_at,@updated_at)
       `).run(task)
-      return this.updateTask(userId, task.id, {}) || task
+      return (await this.updateTask(userId, task.id, {})) || task
     },
-    addGeneratedTasks(userId, tasks) {
-      const roadmapId = this.ensureRoadmap(userId)
+    async addGeneratedTasks(userId, tasks) {
+      const roadmapId = await this.ensureRoadmap(userId)
       const insert = database.prepare(`
         INSERT INTO roadmap_tasks
         (id,roadmap_id,user_id,name,category,status,priority,duration_minutes,week_number,prerequisites_json,completed_at,updated_at)
         VALUES (?,?,?,?,?,'in_progress',?,?,?, '[]',NULL,?)
       `)
-      const transaction = database.transaction(() => tasks.map(task => {
-        const taskId = id('task')
-        insert.run(taskId,roadmapId,userId,task.name,task.category,task.priority,task.duration,task.week,now())
-        return database.prepare(`
+      const transaction = database.transaction(async () => {
+        const inserted = []
+        for (const task of tasks) {
+          const taskId = id('task')
+          await insert.run(taskId,roadmapId,userId,task.name,task.category,task.priority,task.duration,task.week,now())
+          inserted.push(await database.prepare(`
           SELECT id,name,category,status,priority,duration_minutes AS duration,week_number AS week
           FROM roadmap_tasks WHERE id=? AND user_id=?
-        `).get(taskId,userId)
-      }))
+          `).get(taskId,userId))
+        }
+        return inserted
+      })
       return transaction()
     }
   }
 
   const evidence = {
-    list(userId) {
+    async list(userId) {
       return database.prepare(`
         SELECT skill,level,source,metadata_json,event_date AS date
         FROM career_evidence WHERE user_id=? ORDER BY event_date DESC
-      `).all(userId).map(row => ({
+      `).all(userId).then(rows => rows.map(row => ({
         skill: row.skill, level: row.level, source: row.source,
         date: row.date, metadata: parseJson(row.metadata_json, {})
-      }))
+      })))
     },
-    add(userId, event) {
-      database.prepare(`
+    async add(userId, event) {
+      await database.prepare(`
         INSERT INTO career_evidence (id,user_id,skill,level,source,metadata_json,event_date)
         VALUES (?,?,?,?,?,?,?)
       `).run(id('evidence'), userId, event.skill, event.level, event.source,
         JSON.stringify(event.metadata || {}), event.date || now())
     },
-    ensureDemo(userId) {
-      if (this.list(userId).length) return
-      this.add(userId, { skill:'JavaScript',level:'VERIFIED',source:'Assessment',date:now() })
-      this.add(userId, { skill:'React',level:'SUPPORTED',source:'Project evidence',date:now() })
-      this.add(userId, { skill:'SQL',level:'CLAIMED',source:'Profile',date:now() })
+    async ensureDemo(userId) {
+      if ((await this.list(userId)).length) return
+      await this.add(userId, { skill:'JavaScript',level:'VERIFIED',source:'Assessment',date:now() })
+      await this.add(userId, { skill:'React',level:'SUPPORTED',source:'Project evidence',date:now() })
+      await this.add(userId, { skill:'SQL',level:'CLAIMED',source:'Profile',date:now() })
     }
   }
 
   const portfolio = {
-    ensure(userId) {
-      database.prepare(`
+    async ensure(userId) {
+      await database.prepare(`
         INSERT OR IGNORE INTO portfolios (user_id,public,introduction,career_goals,portfolio_json,updated_at)
         VALUES (?,'0','','','{}',?)
       `).run(userId, now())
     },
-    get(userId) {
-      this.ensure(userId)
-      const row = database.prepare('SELECT * FROM portfolios WHERE user_id=?').get(userId)
+    async get(userId) {
+      await this.ensure(userId)
+      const row = await database.prepare('SELECT * FROM portfolios WHERE user_id=?').get(userId)
       const stored = parseJson(row.portfolio_json, {})
-      const projects = database.prepare(`
+      const projects = (await database.prepare(`
         SELECT id,title,description,item_json FROM portfolio_items
         WHERE user_id=? AND item_type='project' ORDER BY created_at
-      `).all(userId).map(item => ({
+      `).all(userId)).map(item => ({
         id: item.id,
         title: item.title,
         description: item.description,
@@ -161,26 +165,26 @@ module.exports = (database, parseJson) => {
         projects
       }
     },
-    update(userId, updates) {
-      const current = this.get(userId)
+    async update(userId, updates) {
+      const current = await this.get(userId)
       const merged = { ...current, ...updates }
-      database.prepare(`
+      await database.prepare(`
         UPDATE portfolios SET public=?,introduction=?,career_goals=?,portfolio_json=?,updated_at=? WHERE user_id=?
       `).run(merged.public ? 1 : 0, merged.introduction || '', merged.careerGoals || '',
         JSON.stringify(merged), now(), userId)
       if (Array.isArray(updates.projects)) {
-        const existingIds = new Set(database.prepare(`
+        const existingIds = new Set((await database.prepare(`
           SELECT id FROM portfolio_items WHERE user_id=? AND item_type='project'
-        `).all(userId).map(row => row.id))
+        `).all(userId)).map(row => row.id))
         const incomingIds = new Set(updates.projects.filter(item => item.id).map(item => item.id))
         for (const oldId of existingIds) {
           if (!incomingIds.has(oldId)) {
-            database.prepare('DELETE FROM portfolio_items WHERE id=? AND user_id=?').run(oldId, userId)
+            await database.prepare('DELETE FROM portfolio_items WHERE id=? AND user_id=?').run(oldId, userId)
           }
         }
         for (const project of updates.projects) {
           const projectId = project.id && existingIds.has(project.id) ? project.id : id('portfolio-project')
-          database.prepare(`
+          await database.prepare(`
             INSERT INTO portfolio_items (id,user_id,item_type,title,description,item_json,updated_at)
             VALUES (?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET title=excluded.title,description=excluded.description,
@@ -194,50 +198,51 @@ module.exports = (database, parseJson) => {
   }
 
   const notifications = {
-    ensureDefaults(userId) {
-      const count = database.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id=?').get(userId).count
-      if (count) return
+    async ensureDefaults(userId) {
+      const count = await database.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id=?').get(userId)
+      if (Number(count.count)) return
       for (const item of [
         { id:'n1',type:'roadmap',title:'Complete SQL joins practice' },
         { id:'n2',type:'twin',title:'CareerTwin refresh is available' }
       ]) {
-        database.prepare(`
+        await database.prepare(`
           INSERT OR IGNORE INTO notifications (id,user_id,type,title,read,created_at)
           VALUES (?,?,?,?,0,?)
         `).run(`${userId}-${item.id}`, userId, item.type, item.title, now())
       }
     },
-    list(userId) {
-      this.ensureDefaults(userId)
+    async list(userId) {
+      await this.ensureDefaults(userId)
       return database.prepare(`
         SELECT id,type,title,read,created_at FROM notifications WHERE user_id=? ORDER BY created_at DESC
-      `).all(userId).map(row => ({
+      `).all(userId).then(rows => rows.map(row => ({
         id: row.id.startsWith(`${userId}-`) ? row.id.slice(userId.length + 1) : row.id,
         type: row.type,
         title: row.title,
         read: Boolean(row.read),
         created_at: row.created_at
-      }))
+      })))
     },
-    markRead(userId, notificationId) {
+    async markRead(userId, notificationId) {
       const storedId = `${userId}-${notificationId}`
-      database.prepare('UPDATE notifications SET read=1 WHERE (id=? OR id=? ) AND user_id=?')
+      await database.prepare('UPDATE notifications SET read=1 WHERE (id=? OR id=? ) AND user_id=?')
         .run(storedId, notificationId, userId)
       const row = database.prepare('SELECT id,type,title,read FROM notifications WHERE (id=? OR id=?) AND user_id=?')
         .get(storedId, notificationId, userId)
-      if (!row) return null
+      const result = await row
+      if (!result) return null
       return {
         id: notificationId,
-        type: row.type,
-        title: row.title,
-        read: Boolean(row.read)
+        type: result.type,
+        title: result.title,
+        read: Boolean(result.read)
       }
     }
   }
 
   const projects = {
-    list(userId) {
-      const rows = database.prepare('SELECT * FROM projects WHERE user_id=? ORDER BY created_at').all(userId)
+    async list(userId) {
+      const rows = await database.prepare('SELECT * FROM projects WHERE user_id=? ORDER BY created_at').all(userId)
       if (!rows.length) return []
       return rows.map(row => ({
         id: row.project_key, title: row.title, status: row.status, difficulty: row.difficulty,
@@ -246,9 +251,9 @@ module.exports = (database, parseJson) => {
         progress: row.progress
       }))
     },
-    start(userId, projectKey, title) {
+    async start(userId, projectKey, title) {
       const projectId = id('project')
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO projects (id,user_id,project_key,title,status,difficulty,technologies_json,progress,project_json,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(user_id,project_key) DO UPDATE SET title=excluded.title,
@@ -256,34 +261,34 @@ module.exports = (database, parseJson) => {
           progress=projects.progress,updated_at=excluded.updated_at
       `).run(projectId, userId, projectKey, title || 'Job Application Tracker', 'in_progress',
         'Intermediate', JSON.stringify(['React','Node.js','MongoDB']), 0, '{}', now())
-      const row = database.prepare('SELECT * FROM projects WHERE user_id=? AND project_key=?').get(userId, projectKey)
+      const row = await database.prepare('SELECT * FROM projects WHERE user_id=? AND project_key=?').get(userId, projectKey)
       return { id: row.project_key, title: row.title, status: row.status, evidence: [], progress: row.progress }
     },
-    submitEvidence(userId, projectKey, evidenceValue) {
-      const row = database.prepare('SELECT * FROM projects WHERE user_id=? AND project_key=?').get(userId, projectKey)
+    async submitEvidence(userId, projectKey, evidenceValue) {
+      const row = await database.prepare('SELECT * FROM projects WHERE user_id=? AND project_key=?').get(userId, projectKey)
       if (!row) throw new Error('Start the project before submitting evidence.')
       const submissionId = id('submission')
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO project_submissions (id,project_id,user_id,submission_json,submitted_at)
         VALUES (?,?,?,?,?)
       `).run(submissionId, row.id, userId, JSON.stringify(evidenceValue), now())
-      database.prepare('UPDATE projects SET status=?,progress=?,updated_at=? WHERE id=?')
+      await database.prepare('UPDATE projects SET status=?,progress=?,updated_at=? WHERE id=?')
         .run('submitted', 100, now(), row.id)
     }
   }
 
   const aiReports = {
-    save(userId, reportType, providerMode, model, report) {
+    async save(userId, reportType, providerMode, model, report) {
       const reportId = id('ai-report')
       const createdAt = now()
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO ai_reports (id,user_id,report_type,provider_mode,model,report_json,created_at)
         VALUES (?,?,?,?,?,?,?)
       `).run(reportId,userId,reportType,providerMode,model || null,JSON.stringify(report),createdAt)
       return { id:reportId, type:reportType, mode:providerMode, model:model || null, report, createdAt }
     },
-    latest(userId, reportType) {
-      const row = database.prepare(`
+    async latest(userId, reportType) {
+      const row = await database.prepare(`
         SELECT id,report_type,provider_mode,model,report_json,created_at
         FROM ai_reports WHERE user_id=? AND report_type=? ORDER BY created_at DESC LIMIT 1
       `).get(userId,reportType)
@@ -296,14 +301,14 @@ module.exports = (database, parseJson) => {
   }
 
   const skillGapReports = {
-    save(userId, report) {
-      const profile = database.prepare(
+    async save(userId, report) {
+      const profile = await database.prepare(
         'SELECT target_career FROM student_profiles WHERE user_id=?'
       ).get(userId)
       const career = profile?.target_career
-        ? database.prepare('SELECT id FROM careers WHERE title=?').get(profile.target_career)
+        ? await database.prepare('SELECT id FROM careers WHERE title=?').get(profile.target_career)
         : null
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO skill_gap_reports (id,user_id,career_id,report_json,created_at)
         VALUES (?,?,?,?,?)
       `).run(id('skill-gap'),userId,career?.id || null,JSON.stringify(report),now())
@@ -311,7 +316,7 @@ module.exports = (database, parseJson) => {
   }
 
   const assessments = {
-    ensure() {
+    async ensure() {
       const catalog = [
         ['assessment-javascript','JavaScript',[
           { id:'q1',prompt:'What does Array.map() return?',options:['A new array','The original array','A boolean','A value'],answer:0,explanation:'map creates a new array containing the mapped values.'},
@@ -349,25 +354,26 @@ module.exports = (database, parseJson) => {
       const readQuestions = database.prepare('SELECT questions_json FROM assessments WHERE skill=?')
       const updateQuestions = database.prepare('UPDATE assessments SET questions_json=? WHERE skill=?')
       for (const [assessmentId, skill, questions] of catalog) {
-        insert.run(assessmentId, skill, JSON.stringify(questions))
-        const existing = parseJson(readQuestions.get(skill)?.questions_json, [])
+        await insert.run(assessmentId, skill, JSON.stringify(questions))
+        const existingRow = await readQuestions.get(skill)
+        const existing = parseJson(existingRow?.questions_json, [])
         if (existing.length < questions.length) {
-          updateQuestions.run(JSON.stringify(questions),skill)
+          await updateQuestions.run(JSON.stringify(questions),skill)
         }
       }
     },
-    start(skill) {
-      this.ensure()
-      const row = database.prepare('SELECT * FROM assessments WHERE skill=? COLLATE NOCASE').get(skill)
+    async start(skill) {
+      await this.ensure()
+      const row = await database.prepare('SELECT * FROM assessments WHERE LOWER(skill)=LOWER(?)').get(skill)
       if (!row) return null
       const questions = parseJson(row.questions_json, [])
       const answers = questions.map(question => ({ id:question.id,answer:question.answer }))
       const publicQuestions = questions.map(question => ({ id:question.id,prompt:question.prompt,options:question.options }))
       return { skill: row.skill, questions:publicQuestions, _answers:answers }
     },
-    submit(userId, skill, submittedAnswers) {
-      this.ensure()
-      const row = database.prepare('SELECT * FROM assessments WHERE skill=? COLLATE NOCASE').get(skill)
+    async submit(userId, skill, submittedAnswers) {
+      await this.ensure()
+      const row = await database.prepare('SELECT * FROM assessments WHERE LOWER(skill)=LOWER(?)').get(skill)
       if (!row) throw new Error('Assessment not found.')
       const questions = parseJson(row.questions_json, [])
       const answerKey = questions.map(question => ({
@@ -385,7 +391,7 @@ module.exports = (database, parseJson) => {
       const score = Math.round(correct / answerKey.length * 100)
       const attemptId = id('attempt')
       const submittedAt = now()
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO assessment_attempts
         (id,user_id,assessment_id,skill,score,answers_json,explanations_json,correct_count,total_count,passed,submitted_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)
@@ -393,26 +399,26 @@ module.exports = (database, parseJson) => {
         JSON.stringify(answerKey.map(item=>item.explanation)),correct,answerKey.length,
         score >= row.pass_score ? 1 : 0,submittedAt)
       if (score >= row.pass_score) {
-        evidence.add(userId,{skill,level:'VERIFIED',source:'Properly scored assessment',date:submittedAt})
+        await evidence.add(userId,{skill,level:'VERIFIED',source:'Properly scored assessment',date:submittedAt})
       }
       return { skill,score,submittedAt,explanations:answerKey.map(item=>item.explanation),
         correct,total:answerKey.length }
     },
-    history(userId) {
+    async history(userId) {
       return database.prepare(`
         SELECT skill,score,answers_json,explanations_json,correct_count,total_count,submitted_at
         FROM assessment_attempts WHERE user_id=? ORDER BY submitted_at DESC
-      `).all(userId).map(row => ({
+      `).all(userId).then(rows => rows.map(row => ({
         skill:row.skill,score:row.score,submittedAt:row.submitted_at,
         explanations:parseJson(row.explanations_json,[]),correct:row.correct_count,total:row.total_count
-      }))
+      })))
     }
   }
 
   const interviews = {
-    create(userId, values) {
+    async create(userId, values) {
       const interviewId = id('interview')
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO interview_sessions
         (id,user_id,career,type,difficulty,question,status,created_at,ai_mode)
         VALUES (?,?,?,?,?,?,?, ?,?)
@@ -422,33 +428,33 @@ module.exports = (database, parseJson) => {
         'in_progress',now(),values.aiMode || 'demo')
       return this.get(userId, interviewId)
     },
-    get(userId, interviewId) {
-      const row = database.prepare('SELECT * FROM interview_sessions WHERE id=? AND user_id=?')
+    async get(userId, interviewId) {
+      const row = await database.prepare('SELECT * FROM interview_sessions WHERE id=? AND user_id=?')
         .get(interviewId,userId)
       if (!row) return null
       return { id:row.id,career:row.career,type:row.type,difficulty:row.difficulty,
         question:row.question,status:row.status,aiMode:row.ai_mode,createdAt:row.created_at }
     },
-    submit(userId, interviewId, answer, feedback) {
-      const row = database.prepare('SELECT * FROM interview_sessions WHERE id=? AND user_id=?')
+    async submit(userId, interviewId, answer, feedback) {
+      const row = await database.prepare('SELECT * FROM interview_sessions WHERE id=? AND user_id=?')
         .get(interviewId,userId)
       if (!row) return null
       const safeFeedback = {
         ...feedback,
         advisory:'Practice feedback is advisory and is not an employer evaluation.'
       }
-      const transaction = database.transaction(() => {
-        database.prepare('UPDATE interview_sessions SET answer=?,status=?,completed_at=? WHERE id=? AND user_id=?')
+      const transaction = database.transaction(async () => {
+        await database.prepare('UPDATE interview_sessions SET answer=?,status=?,completed_at=? WHERE id=? AND user_id=?')
           .run(answer,'completed',now(),interviewId,userId)
-        database.prepare(`
+        await database.prepare(`
           INSERT INTO interview_feedback (id,interview_id,user_id,feedback_json,created_at)
           VALUES (?,?,?,?,?)
         `).run(id('feedback'),interviewId,userId,JSON.stringify(safeFeedback),now())
       })
-      transaction()
+      await transaction()
       return safeFeedback
     },
-    list(userId) {
+    async list(userId) {
       return database.prepare(`
         SELECT sessions.id,sessions.career,sessions.type,sessions.difficulty,sessions.question,
           sessions.status,sessions.answer,sessions.ai_mode,sessions.created_at,sessions.completed_at,
@@ -456,63 +462,64 @@ module.exports = (database, parseJson) => {
         FROM interview_sessions sessions
         LEFT JOIN interview_feedback feedback ON feedback.interview_id=sessions.id AND feedback.user_id=sessions.user_id
         WHERE sessions.user_id=? ORDER BY sessions.created_at DESC
-      `).all(userId).map(row => ({
+      `).all(userId).then(rows => rows.map(row => ({
         ...row,
         feedback:parseJson(row.feedback_json,null),
         aiMode:row.ai_mode,
         createdAt:row.created_at
-      }))
+      })))
     }
   }
 
   const resumes = {
-    save(userId, text, analysis) {
-      database.prepare(`
+    async save(userId, text, analysis) {
+      await database.prepare(`
         INSERT INTO resumes (id,user_id,text,analysis_json,updated_at)
         VALUES (?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET text=excluded.text,analysis_json=excluded.analysis_json,updated_at=excluded.updated_at
       `).run(`resume-${userId}`,userId,text,JSON.stringify(analysis),now())
     },
-    get(userId) {
-      const row = database.prepare('SELECT * FROM resumes WHERE user_id=?').get(userId)
+    async get(userId) {
+      const row = await database.prepare('SELECT * FROM resumes WHERE user_id=?').get(userId)
       if (!row) return null
       return { text:row.text,analysis:parseJson(row.analysis_json,{}),updatedAt:row.updated_at }
     }
   }
 
   const resumeUploads = {
-    save(userId, upload) {
+    async save(userId, upload) {
       const uploadId = id('resume-upload')
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO resume_uploads
           (id,user_id,original_filename,mime_type,size_bytes,content,created_at)
         VALUES (?,?,?,?,?,?,?)
       `).run(uploadId,userId,upload.filename,upload.mimeType,upload.content.length,upload.content,now())
-      return this.list(userId).find(item => item.id === uploadId)
+      return (await this.list(userId)).find(item => item.id === uploadId)
     },
-    list(userId) {
+    async list(userId) {
       return database.prepare(`
-        SELECT id,original_filename AS filename,mime_type AS contentType,
-          size_bytes AS sizeBytes,created_at AS createdAt
+        SELECT id,original_filename AS filename,mime_type AS "contentType",
+          size_bytes AS "sizeBytes",created_at AS "createdAt"
         FROM resume_uploads WHERE user_id=? ORDER BY created_at DESC,id DESC
       `).all(userId)
     },
-    get(userId, uploadId) {
-      return database.prepare(`
-        SELECT id,original_filename AS filename,mime_type AS contentType,
-          size_bytes AS sizeBytes,content,created_at AS createdAt
+    async get(userId, uploadId) {
+      return (await database.prepare(`
+        SELECT id,original_filename AS filename,mime_type AS "contentType",
+          size_bytes AS "sizeBytes",content,created_at AS "createdAt"
         FROM resume_uploads WHERE id=? AND user_id=?
-      `).get(uploadId,userId) || null
+      `).get(uploadId,userId)) || null
     },
-    remove(userId, uploadId) {
-      return database.prepare('DELETE FROM resume_uploads WHERE id=? AND user_id=?')
-        .run(uploadId,userId).changes > 0
+    async remove(userId, uploadId) {
+      const result = await database.prepare('DELETE FROM resume_uploads WHERE id=? AND user_id=?')
+        .run(uploadId,userId)
+      return result.changes > 0
     }
   }
 
   const careerDna = {
-    get(userId) {
-      const row = database.prepare(
+    async get(userId) {
+      const row = await database.prepare(
         'SELECT answers_json,profile_label,summary,updated_at FROM career_dna WHERE user_id=?'
       ).get(userId)
       if (!row) return null
@@ -523,8 +530,8 @@ module.exports = (database, parseJson) => {
         updatedAt: row.updated_at
       }
     },
-    save(userId, answers, label, summary) {
-      database.prepare(`
+    async save(userId, answers, label, summary) {
+      await database.prepare(`
         INSERT INTO career_dna (user_id,answers_json,profile_label,summary,updated_at)
         VALUES (?,?,?,?,?)
         ON CONFLICT(user_id) DO UPDATE SET answers_json=excluded.answers_json,
@@ -534,88 +541,95 @@ module.exports = (database, parseJson) => {
   }
 
   const careerRecommendations = {
-    saveSelection(userId, career) {
-      database.prepare(`
-        INSERT OR REPLACE INTO career_recommendations (user_id,career_id,match_score,reason)
+    async saveSelection(userId, career) {
+      await database.prepare(`
+        INSERT INTO career_recommendations (user_id,career_id,match_score,reason)
         VALUES (?,?,?,?)
+        ON CONFLICT(user_id,career_id) DO UPDATE SET
+          match_score=excluded.match_score,reason=excluded.reason,created_at=excluded.created_at
       `).run(userId, career.id, career.match, 'Selected by the student')
     }
   }
 
   const auth = {
-    createSession(userId, jti, expiresAt) {
-      database.prepare(`
+    async createSession(userId, jti, expiresAt) {
+      await database.prepare(`
         INSERT INTO auth_sessions (jti,user_id,expires_at,created_at)
         VALUES (?,?,?,?)
       `).run(jti,userId,expiresAt,now())
     },
-    sessionIsActive(jti, userId) {
-      const row = database.prepare(`
+    async sessionIsActive(jti, userId) {
+      const row = await database.prepare(`
         SELECT jti FROM auth_sessions
         WHERE jti=? AND user_id=? AND revoked_at IS NULL AND expires_at>?
       `).get(jti,userId,new Date().toISOString())
       return Boolean(row)
     },
-    revokeSession(jti, userId) {
-      database.prepare(`
+    async revokeSession(jti, userId) {
+      await database.prepare(`
         UPDATE auth_sessions SET revoked_at=? WHERE jti=? AND user_id=? AND revoked_at IS NULL
       `).run(now(),jti,userId)
     },
-    revokeAllSessions(userId) {
-      database.prepare(`
+    async revokeAllSessions(userId) {
+      await database.prepare(`
         UPDATE auth_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL
       `).run(now(),userId)
     },
-    createResetToken(userId) {
+    async createResetToken(userId) {
       const token = crypto.randomBytes(32).toString('base64url')
       const tokenHash = crypto.createHash('sha256').update(token).digest('hex')
       const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString()
-      database.prepare(`
-        UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL
-      `).run(now(),userId)
-      database.prepare(`
-        INSERT INTO password_reset_tokens (id,user_id,token_hash,expires_at,created_at)
-        VALUES (?,?,?,?,?)
-      `).run(id('reset'),userId,tokenHash,expiresAt,now())
+      await database.transaction(async () => {
+        await database.prepare(`
+          UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL
+        `).run(now(),userId)
+        await database.prepare(`
+          INSERT INTO password_reset_tokens (id,user_id,token_hash,expires_at,created_at)
+          VALUES (?,?,?,?,?)
+        `).run(id('reset'),userId,tokenHash,expiresAt,now())
+      })()
       return { token, expiresAt }
     },
-    resetPassword(token, passwordHash) {
+    async resetPassword(token, passwordHash) {
       const tokenHash = crypto.createHash('sha256').update(token).digest('hex')
-      const row = database.prepare(`
+      return database.transaction(async () => {
+        const row = await database.prepare(`
         SELECT * FROM password_reset_tokens
         WHERE token_hash=? AND used_at IS NULL AND expires_at>?
-      `).get(tokenHash,now())
-      if (!row) return null
-      const transaction = database.transaction(() => {
-        database.prepare('UPDATE users SET password_hash=?,updated_at=? WHERE id=?')
+        `).get(tokenHash,now())
+        if (!row) return null
+        const claimed = await database.prepare(`
+          UPDATE password_reset_tokens SET used_at=? WHERE id=? AND used_at IS NULL
+        `).run(now(),row.id)
+        if (!claimed.changes) return null
+        await database.prepare('UPDATE users SET password_hash=?,updated_at=? WHERE id=?')
           .run(passwordHash,now(),row.user_id)
-        database.prepare('UPDATE password_reset_tokens SET used_at=? WHERE id=?')
-          .run(now(),row.id)
-        this.revokeAllSessions(row.user_id)
-      })
-      transaction()
-      return row.user_id
+        await this.revokeAllSessions(row.user_id)
+        return row.user_id
+      })()
     }
   }
 
   const admin = {
-    audit(actorUserId, action, details) {
-      database.prepare(`
+    async audit(actorUserId, action, details) {
+      await database.prepare(`
         INSERT INTO admin_audit_logs (id,actor_user_id,action,details_json,created_at)
         VALUES (?,?,?,?,?)
       `).run(id('audit'),actorUserId || null,action,JSON.stringify(details || {}),now())
     },
-    dashboard() {
+    async dashboard() {
+      const tableCounts = await Promise.all([
+        'users', 'student_profiles', 'projects', 'assessment_attempts', 'interview_sessions', 'careers'
+      ].map(async table => {
+        const result = await database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()
+        return Number(result.count)
+      }))
       return {
-        users:database.prepare('SELECT COUNT(*) AS count FROM users').get().count,
-        profiles:database.prepare('SELECT COUNT(*) AS count FROM student_profiles').get().count,
-        projects:database.prepare('SELECT COUNT(*) AS count FROM projects').get().count,
-        assessments:database.prepare('SELECT COUNT(*) AS count FROM assessment_attempts').get().count,
-        interviews:database.prepare('SELECT COUNT(*) AS count FROM interview_sessions').get().count,
-        careers:database.prepare('SELECT COUNT(*) AS count FROM careers').get().count
+        users:tableCounts[0], profiles:tableCounts[1], projects:tableCounts[2],
+        assessments:tableCounts[3], interviews:tableCounts[4], careers:tableCounts[5]
       }
     },
-    users() {
+    async users() {
       return database.prepare(`
         SELECT id,name,email,username,college,degree,graduation_year,role,created_at
         FROM users ORDER BY created_at DESC
@@ -624,36 +638,40 @@ module.exports = (database, parseJson) => {
   }
 
   const readiness = {
-    get(userId) {
-      const evidenceList = evidence.list(userId)
-      const completed = database.prepare(`
+    async get(userId) {
+      const evidenceList = await evidence.list(userId)
+      const [completedRow,taskCountRow,attemptSummary,projectSummary,interviewSummary,resume,portfolioData,profileData] = await Promise.all([
+        database.prepare(`
         SELECT COUNT(*) AS count FROM roadmap_tasks WHERE user_id=? AND status='completed'
-      `).get(userId).count
-      const taskCount = database.prepare('SELECT COUNT(*) AS count FROM roadmap_tasks WHERE user_id=?').get(userId).count
-      const attemptSummary = database.prepare(`
-        SELECT COUNT(*) AS count,ROUND(AVG(score)) AS average FROM assessment_attempts WHERE user_id=?
-      `).get(userId)
-      const projectSummary = database.prepare(`
+        `).get(userId),
+        database.prepare('SELECT COUNT(*) AS count FROM roadmap_tasks WHERE user_id=?').get(userId),
+        database.prepare(`
+        SELECT COUNT(*) AS count,AVG(score) AS average FROM assessment_attempts WHERE user_id=?
+        `).get(userId),
+        database.prepare(`
         SELECT COUNT(*) AS total,SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END) AS submitted
         FROM projects WHERE user_id=?
-      `).get(userId)
-      const interviewSummary = database.prepare(`
+        `).get(userId),
+        database.prepare(`
         SELECT COUNT(*) AS total,SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed
         FROM interview_sessions WHERE user_id=?
-      `).get(userId)
-      const resume = resumes.get(userId)
-      const portfolioData = portfolio.get(userId)
+        `).get(userId),
+        resumes.get(userId),
+        portfolio.get(userId),
+        profile.get(userId)
+      ])
+      const completed = Number(completedRow.count)
+      const taskCount = Number(taskCountRow.count)
       const preparationMilestones = [
         Boolean(resume),
         Boolean(portfolioData.introduction?.trim()),
         portfolioData.projects.length > 0
       ]
       const completedPreparationMilestones = preparationMilestones.filter(Boolean).length
-      const profileData = profile.get(userId) || {}
-      const targetCareer = database.prepare('SELECT id FROM careers WHERE title=?').get(profileData.targetCareer)
-      const targetSkills = targetCareer ? database.prepare(`
+      const targetCareer = await database.prepare('SELECT id FROM careers WHERE title=?').get(profileData?.targetCareer)
+      const targetSkills = targetCareer ? await database.prepare(`
         SELECT s.name FROM skills s JOIN career_skills cs ON cs.skill_id=s.id WHERE cs.career_id=?
-      `).all(targetCareer.id).map(row=>row.name) : []
+      `).all(targetCareer.id).then(rows => rows.map(row=>row.name)) : []
       const verifiedSkills = new Set(evidenceList.filter(item=>item.level==='VERIFIED').map(item=>item.skill.toLowerCase()))
       const alignedSkills = targetSkills.filter(skill=>verifiedSkills.has(skill.toLowerCase())).length
       const categories = {
@@ -676,7 +694,8 @@ module.exports = (database, parseJson) => {
         ? Math.round(availableCategories.reduce((sum,item)=>sum+item,0)/availableCategories.length)
         : null
       return { categories,
-        score:{ method:'Average of available measured categories',value,assessmentAverage:attemptSummary.average },
+        score:{ method:'Average of available measured categories',value,
+          assessmentAverage:attemptSummary.average === null ? null : Math.round(Number(attemptSummary.average)) },
         counts:{ evidence:evidenceCount,roadmapCompleted:completed,roadmapTotal:taskCount,
           projectsSubmitted:Number(projectSummary.submitted || 0),projectsTotal:Number(projectSummary.total || 0),
           interviewsCompleted:Number(interviewSummary.completed || 0),interviewsTotal:Number(interviewSummary.total || 0),
